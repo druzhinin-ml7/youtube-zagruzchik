@@ -1,0 +1,14 @@
+# сборка и окружение
+build/venv/
+build/dist/
+build/pyi/
+build/release/
+build/deps/
+build/icon/app.iconset/
+*.dmg
+*.log
+__pycache__/
+.DS_Store
+# старый прототип
+YouTube MP3.app/
+mp3_downloader.py
