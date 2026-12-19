@@ -16,9 +16,10 @@ import time
 import urllib.request
 
 APP_NAME = "YouTube Загрузчик"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YouTube Downloader")
 SETTINGS_PATH = os.path.join(SUPPORT_DIR, "settings.json")
+WORK_DIR = os.path.expanduser("~/Library/Caches/YouTube Downloader/work")
 UPDATED_YTDLP = os.path.join(SUPPORT_DIR, "yt-dlp.zip")
 YTDLP_RELEASE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
 
@@ -78,7 +79,7 @@ def build_args(mode, quality, playlist, folder):
         "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg",
         "--yes-playlist" if playlist else "--no-playlist",
         "--ignore-errors", "--no-overwrites",
-        "-P", folder, "-o", "%(title)s.%(ext)s",
+        "-P", folder, "-P", f"temp:{WORK_DIR}", "-o", "%(title)s.%(ext)s",
     ]
     if mode.startswith("Музыка"):
         kbps = quality.split()[0]
@@ -349,6 +350,8 @@ class App:
 
         self.saved = []
         self.existing = []
+        self.kbps = int(self.quality.get().split()[0]) if self.mode.get().startswith("Музыка") else 0
+        self.target_folder = folder
         self.target_ext = "mp3" if self.mode.get().startswith("Музыка") else "mp4"
         self.cancel.clear()
         self.stop_spinner()
@@ -406,24 +409,52 @@ class App:
         self.events.put(("progress", (pct, f"{prefix}Скачиваю{part}: {info.get('title', '')} — {pct:.0f}%")))
 
     def on_pp(self, d):
+        """Этапы после скачивания. Для конвертации и копирования считаем проценты
+        по размеру файла, который сейчас пишется."""
         names = {
-            "ExtractAudio": "Конвертирую в MP3 (длинный микс — до минуты)…",
-            "Merger": "Соединяю видео и звук…",
-            "EmbedThumbnail": "Добавляю обложку…",
+            "ExtractAudio": "Конвертирую в MP3",
+            "Merger": "Соединяю видео и звук",
+            "EmbedThumbnail": "Добавляю обложку",
+            "MoveFilesAfterDownload": "Сохраняю в папку",
         }
-        msg = names.get(d.get("postprocessor"))
+        pp = d.get("postprocessor")
+        msg = names.get(pp)
         if not msg:
             return
-        if d.get("status") == "started":
-            self.events.put(("pp_start", msg))
-        elif d.get("status") == "finished":
+        if d.get("status") == "finished":
             self.events.put(("pp_end", None))
+            return
+        if d.get("status") != "started":
+            return
+        info = d.get("info_dict") or {}
+        src = info.get("filepath") or ""
+        watch, expected = None, 0
+        try:
+            if pp == "ExtractAudio" and src and info.get("duration") and self.kbps:
+                # MP3 с постоянным битрейтом: размер = длительность × битрейт
+                watch = os.path.splitext(src)[0] + ".mp3"
+                expected = info["duration"] * self.kbps * 1000 / 8
+            elif pp == "MoveFilesAfterDownload" and src and os.path.exists(src):
+                dest = os.path.join(self.target_folder, os.path.basename(src))
+                if os.stat(src).st_dev != os.stat(self.target_folder).st_dev:  # другой диск — будет копирование
+                    watch, expected = dest, os.path.getsize(src)
+        except OSError:
+            watch = None
+        if pp == "MoveFilesAfterDownload" and not watch:
+            return  # тот же диск: перемещение мгновенное
+        self.events.put(("pp_start", (msg, watch, expected)))
 
     # ---------- «крутилка» и секундомер, пока идёт конвертация ----------
-    def start_spinner(self, msg):
-        self.pp_msg, self.pp_t0 = msg, time.monotonic()
-        self.bar.configure(mode="indeterminate")
-        self.bar.start(12)
+    def start_spinner(self, data):
+        self.pp_msg, self.pp_watch, self.pp_expected = data
+        self.pp_t0 = time.monotonic()
+        self.bar.stop()
+        if self.pp_watch:
+            self.bar.configure(mode="determinate")
+            self.bar["value"] = 0
+        else:
+            self.bar.configure(mode="indeterminate")
+            self.bar.start(12)
         self.tick()
 
     def stop_spinner(self):
@@ -431,11 +462,30 @@ class App:
         self.bar.stop()
         self.bar.configure(mode="determinate")
 
+    @staticmethod
+    def mmss(sec):
+        sec = max(0, int(sec))
+        return f"{sec // 60}:{sec % 60:02d}"
+
     def tick(self):
         if not getattr(self, "pp_t0", None):
             return
-        sec = int(time.monotonic() - self.pp_t0)
-        self.status.set(f"{self.pp_msg}  {sec // 60}:{sec % 60:02d}")
+        elapsed = time.monotonic() - self.pp_t0
+        size = 0
+        if self.pp_watch:
+            try:
+                size = os.path.getsize(self.pp_watch)
+            except OSError:
+                pass
+        if self.pp_watch and self.pp_expected:
+            pct = min(99.0, size / self.pp_expected * 100)
+            self.bar["value"] = pct
+            left = ""
+            if size > 0 and elapsed > 2:
+                left = f" · осталось ~{self.mmss(elapsed * (self.pp_expected - size) / size)}"
+            self.status.set(f"{self.pp_msg}… {pct:.0f}%{left}")
+        else:
+            self.status.set(f"{self.pp_msg}…  {self.mmss(elapsed)}")
         self.root.after(500, self.tick)
 
     def stop(self):
