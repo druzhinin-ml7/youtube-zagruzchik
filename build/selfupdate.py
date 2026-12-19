@@ -44,6 +44,42 @@ def current_app_path():
     return path if path.endswith(".app") else None
 
 
+def _translocated_source(app_path):
+    """Если macOS запустила программу из временной папки (AppTranslocation) — откуда на самом деле
+    (например, «/Volumes/YouTube Загрузчик/YouTube Загрузчик.app» с установочного диска)."""
+    if not app_path or "/AppTranslocation/" not in app_path:
+        return None
+    root = app_path.split("/AppTranslocation/", 1)[0] + "/AppTranslocation/" + \
+        app_path.split("/AppTranslocation/", 1)[1].split("/", 1)[0]
+    out = subprocess.run(["/sbin/mount"], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if " on " in line and line.split(" on ", 1)[1].startswith(root + " ("):
+            return line.split(" on ", 1)[0]
+    return None
+
+
+def _writable(path):
+    return os.access(os.path.dirname(path), os.W_OK) and (not os.path.exists(path) or os.access(path, os.W_OK))
+
+
+def install_target(app_path):
+    """Куда ставить новую версию. Обычно — на место текущей. Но если программу открыли прямо
+    с установочного диска (DMG) или macOS запустила её из временной папки, ставим в «Программы»."""
+    if not app_path:
+        return None
+    src = _translocated_source(app_path)
+    running_from = src or app_path
+    if "/AppTranslocation/" not in app_path and not running_from.startswith("/Volumes/") and _writable(app_path):
+        return app_path
+    name = os.path.basename(running_from)
+    for base in ("/Applications", os.path.expanduser("~/Applications")):
+        cand = os.path.join(base, name)
+        if os.path.isdir(cand) and _writable(cand):
+            return cand
+    cand = os.path.join("/Applications", name)
+    return cand if _writable(cand) else None
+
+
 def _get(url, ctx, timeout=30):
     req = urllib.request.Request(url, headers={**UA, "Accept": "application/vnd.github+json"})
     return urllib.request.urlopen(req, context=ctx, timeout=timeout)
@@ -116,11 +152,16 @@ def _run(*cmd):
     return res.stdout
 
 
-def install(dmg_path, app_path, pid, log_path):
+def install(dmg_path, running_app, pid, log_path):
     """Готовит новую версию рядом со старой и запускает замену после выхода программы."""
+    app_path = install_target(running_app)
+    if not app_path:
+        raise UpdateError(f"некуда поставить новую версию — нет прав на запись в «Программы». "
+                          f"Скачай её вручную: {RELEASES_PAGE}")
     parent = os.path.dirname(app_path)
-    if not os.access(parent, os.W_OK) or not os.access(app_path, os.W_OK):
-        raise UpdateError(f"нет прав на запись в «{parent}». Скачай новую версию вручную: {RELEASES_PAGE}")
+    # программу открыли прямо с установочного диска — после обновления этот диск отключим
+    src = _translocated_source(running_app) or running_app
+    old_volume = "/".join(src.split("/")[:3]) if src.startswith("/Volumes/") else ""
 
     mount = tempfile.mkdtemp(prefix="ytz-mount-")
     staged = os.path.join(parent, ".youtube-zagruzchik-update.app")
@@ -150,14 +191,17 @@ def install(dmg_path, app_path, pid, log_path):
     script = f"""#!/bin/bash
 while kill -0 {pid} 2>/dev/null; do sleep 0.3; done
 rm -rf {q(backup)}
-if mv {q(app_path)} {q(backup)} && mv {q(staged)} {q(app_path)}; then
+ok=1
+if [ -d {q(app_path)} ]; then mv {q(app_path)} {q(backup)} || ok=0; fi
+if [ $ok = 1 ] && mv {q(staged)} {q(app_path)}; then
   rm -rf {q(backup)}
-  echo "updated OK"
+  echo "updated OK: {app_path}"
 else
   [ ! -d {q(app_path)} ] && [ -d {q(backup)} ] && mv {q(backup)} {q(app_path)}
   echo "update FAILED, old version restored"
 fi
 rm -f {q(dmg_path)}
+{f"/usr/bin/hdiutil detach -quiet {q(old_volume)} || true" if old_volume else ""}
 open {q(app_path)}
 """
     script_path = os.path.join(os.path.dirname(log_path), "apply-update.sh")

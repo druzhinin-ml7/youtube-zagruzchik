@@ -18,7 +18,7 @@ from datetime import datetime
 import urllib.request
 
 APP_NAME = "YouTube Загрузчик"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.3.2"
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YouTube Downloader")
 SETTINGS_PATH = os.path.join(SUPPORT_DIR, "settings.json")
 WORK_DIR = os.path.expanduser("~/Library/Caches/YouTube Downloader/work")
@@ -667,17 +667,21 @@ class Controller:
         if self.task or self.queue_running:
             return
         self.task = "ytdlp"
-        self.set_current(0, "Скачиваю свежую версию загрузчика с GitHub…", busy=True, indeterminate=True)
+        self.set_current(0, "Проверяю модуль YouTube на GitHub…", busy=True, indeterminate=True)
         self.push("state", self.state())
 
         def job():
             try:
                 v = update_yt_dlp()
-                self.toast(f"Загрузчик обновлён до {v}. Закрой и снова открой программу", "ok")
-                text = f"Загрузчик обновлён до {v} — перезапусти программу"
+                if v == yt_dlp.version.__version__:
+                    self.toast(f"Модуль YouTube уже свежий ({v}) — ничего делать не нужно", "ok")
+                    text = f"Модуль YouTube уже свежий ({v})"
+                else:
+                    self.toast(f"Модуль YouTube обновлён до {v}. Закрой и снова открой программу", "ok")
+                    text = f"Модуль YouTube обновлён до {v} — закрой и снова открой программу"
             except Exception as e:  # noqa: BLE001
-                self.toast(f"Не удалось обновить: {e}", "error")
-                text = "Не удалось обновить загрузчик"
+                self.toast(f"Не удалось проверить модуль YouTube: {e}", "error")
+                text = "Не удалось проверить модуль YouTube"
             self.task = None
             self.current = {"pct": 0, "text": text, "busy": False, "indeterminate": False}
             self.push("state", self.state())
