@@ -422,6 +422,57 @@ h1 { margin: 0; font-size: 40px; line-height: 1.08; font-weight: 500; letter-spa
 .pill.white.dest-btn, :root[data-theme=dark] .pill.white.dest-btn, .dark .pill.white.dest-btn { background: #fff !important; color: #1d2026 !important; }
 .hero { border: 1px solid rgba(255,255,255,.06); }
 .hero::before { opacity: .35; }
+
+/* ---------- окно как у приложений Apple: кнопки окна внутри, без серой полосы ---------- */
+.shell { padding: 0; gap: 0; grid-template-columns: 240px 1fr; }
+.side { border-radius: 0; box-shadow: none; padding: 46px 12px 12px; border-right: 1px solid var(--line); }
+.main { padding: 14px 16px 14px 16px; }
+
+/* ---------- компактная графитовая панель ---------- */
+.hero { padding: 16px 20px 16px; border-radius: 22px; }
+.hero-top { gap: 12px; align-items: center; }
+.mode-seg { padding: 3px; }
+.mode-seg button { padding: 8px 14px; font-size: 14px; }
+.dest { flex: 1; min-width: 0; margin-top: 0; padding: 6px 6px 6px 8px; border-radius: 16px; gap: 10px; }
+.dest-ic { width: 36px; height: 36px; border-radius: 11px; }
+.dest-ic svg { width: 20px; height: 20px; }
+.dest-txt small { font-size: 11.5px; }
+.dest-txt b { font-size: 15px; line-height: 1.25; }
+.dest-sub { font-size: 12px; margin-top: 0; }
+.dest-btn { height: 34px; padding: 0 14px; font-size: 13.5px; }
+.ask { flex-direction: row; align-items: stretch; margin-top: 12px; gap: 10px; }
+.ask-field { min-height: 58px; border-radius: 16px; }
+.ask .pill.go { width: auto; flex: none; min-width: 210px; height: auto; padding: 0 30px; font-size: 19px; font-weight: 700; border-radius: 16px; }
+.hero-mid { margin-top: 14px; align-items: center; }
+.hero-label { font-size: 14px; }
+.hero-big { font-size: 46px; margin-top: 2px; }
+.hero-big .unit { font-size: 17px; margin-left: 3px; }
+.hero-row { gap: 14px; align-items: center; }
+.hero-action { padding-bottom: 0; }
+.hero-action b { font-size: 19px; }
+.hero-action small { font-size: 13px; }
+.hero-text { font-size: 14px; margin-top: 2px; min-height: 0; }
+.pbar { height: 8px; margin-top: 12px; }
+.steps { margin-top: 10px; font-size: 13px; gap: 6px; }
+.steps span { padding: 3px 10px; }
+.coming { margin-top: 12px; }
+.coming-head { font-size: 14px; margin-bottom: 2px; }
+.q-row { padding: 7px 10px; gap: 12px; border-radius: 14px; }
+.q-row .ic { width: 32px; height: 32px; }
+#queue .q-empty { min-height: 38px; padding: 8px 16px; font-size: 13.5px; }
+.done-badge { width: 52px; height: 52px; }
+.done-badge svg { width: 28px; height: 28px; }
+.done-badge.stop { background: rgba(255,255,255,.22); }
+.done-txt b { font-size: 23px; }
+.done-txt small { font-size: 14px; }
+#btn-stop { height: 38px; padding: 0 18px; font-size: 14px; font-weight: 600; }
+.set-card { margin-top: 12px; padding-top: 14px; padding-bottom: 14px; }
+.set-top { margin-bottom: 10px; }
+.tog { padding: 8px 14px; }
+.stat { min-height: 112px; }
+.stats { margin-top: 12px; }
+.stat .big { font-size: 34px; margin-top: 6px; }
+@media (max-width: 1180px) { .dest-sub { display: none; } .ask .pill.go { min-width: 170px; padding: 0 22px; } }
 </style>
 </head>
 <body>
@@ -464,17 +515,7 @@ h1 { margin: 0; font-size: 40px; line-height: 1.08; font-weight: 500; letter-spa
               <button data-m="mp3">♪  Музыка · MP3</button>
               <button data-m="mp4">▶  Видео · MP4</button>
             </div>
-          </div>
-          <div class="ask">
-            <div class="ask-field">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
-              <textarea id="links" rows="1" placeholder="Вставьте ссылку из YouTube сюда" spellcheck="false"></textarea>
-              <button class="pill small glass" id="btn-paste">Вставить</button>
-            </div>
-            <button class="pill go" id="btn-go">Скачать</button>
-          </div>
-
-          <div class="dest">
+            <div class="dest">
             <div class="dest-ic" id="dest-ic"></div>
             <div class="dest-txt">
               <small>Куда сохраняю</small>
@@ -483,6 +524,15 @@ h1 { margin: 0; font-size: 40px; line-height: 1.08; font-weight: 500; letter-spa
             </div>
             <button class="pill glass dest-btn" id="btn-open">Открыть</button>
             <button class="pill white dest-btn" id="btn-folder">Изменить</button>
+          </div>
+          </div>
+          <div class="ask">
+            <div class="ask-field">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>
+              <textarea id="links" rows="1" placeholder="Вставьте ссылку из YouTube сюда" spellcheck="false"></textarea>
+              <button class="pill small glass" id="btn-paste">Вставить</button>
+            </div>
+            <button class="pill go" id="btn-go">Скачать</button>
           </div>
 
           <div class="hero-mid">
@@ -601,6 +651,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 let api = null, S = null, results = [], picked = new Set();
 
 const ICON = {
+  stop: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>',
   check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>',
   x: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M7 7l10 10M17 7 7 17"/></svg>',
   down: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v11"/><path d="m7 11 5 5 5-5"/></svg>',
@@ -749,8 +800,11 @@ function renderCurrent(c) {
     $('.hero-label').style.display = 'none';
     big.classList.add('hidden');
     act.className = 'hero-action done';
-    act.innerHTML = `<div class="done-badge ${c.ok ? 'ok' : 'bad'}">${c.ok ? ICON.check : ICON.x}</div>
-      <div class="done-txt"><b>${c.ok ? 'Готово — скачано!' : 'Не получилось скачать'}</b><small>${esc(c.text || '')}</small></div>`;
+    const kind = c.ok ? 'ok' : c.cancelled ? 'stop' : 'bad';
+    const head = c.ok ? 'Готово — скачано!' : c.cancelled ? 'Остановлено' : 'Не получилось скачать';
+    const ic = c.ok ? ICON.check : c.cancelled ? ICON.stop : ICON.x;
+    act.innerHTML = `<div class="done-badge ${kind}">${ic}</div>
+      <div class="done-txt"><b>${head}</b><small>${esc(c.text || '')}</small></div>`;
     $('#hero-text').textContent = '';
   } else {
     big.classList.add('hidden');

@@ -11,6 +11,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import threading
 import time
 import unicodedata
 import uuid
@@ -285,6 +286,10 @@ class Engine:
         self.work_root = work_root
         self.emit = emit
         self.cancel = cancel_event
+        self._tl = threading.local()   # у каждой загрузки — свой флаг «отменить» (см. run)
+
+    def _cancel_ev(self):
+        return getattr(self._tl, "cancel", None) or self.cancel
 
     # --- поиск по названию
     def search(self, query, count=12):
@@ -310,6 +315,10 @@ class Engine:
         """Возвращает (код, [(путь, название, url)], [уже были], [спасённые]).
         «Спасённые» — готовые файлы, которые не удалось записать, потому что отключили наушники:
         они лежат во временной папке и ждут, куда их сохранить (см. deliver_rescued)."""
+        # Запоминаем флаг отмены именно этой загрузки: если её отменили, а следом начали новую,
+        # старая всё равно увидит свой флаг и бросит работу.
+        cancel = self.cancel
+        self._tl.cancel = cancel
         work = os.path.join(self.work_root, uuid.uuid4().hex[:8])
         os.makedirs(work, exist_ok=True)
         captured, existing, rescued = [], [], []
@@ -317,8 +326,8 @@ class Engine:
             opts = yt_dlp.parse_options(build_args(job, self.ffmpeg_dir, self.deno, work)).ydl_opts
             opts.update({
                 "logger": Logger(self.emit),
-                "progress_hooks": [self._on_progress],
-                "postprocessor_hooks": [lambda d: self._on_pp(d, job)],
+                "progress_hooks": [lambda d: self._on_progress(d, cancel)],
+                "postprocessor_hooks": [lambda d: self._on_pp(d, job, cancel)],
                 "noprogress": True,
             })
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -412,11 +421,11 @@ class Engine:
 
     # --- yt-dlp: прогресс скачивания
     def _check_cancel(self):
-        if self.cancel.is_set():
+        if self._cancel_ev().is_set():
             raise Cancelled()
 
-    def _on_progress(self, d):
-        if self.cancel.is_set():
+    def _on_progress(self, d, cancel):
+        if cancel.is_set():
             raise DownloadCancelled()
         if d.get("status") != "downloading":
             return
@@ -432,7 +441,9 @@ class Engine:
         self.emit("progress", (pct, action, tail, "dl", info.get("title") or ""))
 
     # --- yt-dlp: этапы обработки (для MP3 считаем проценты по размеру файла)
-    def _on_pp(self, d, job):
+    def _on_pp(self, d, job, cancel):
+        if cancel.is_set():
+            raise DownloadCancelled()
         names = {"ExtractAudio": "Готовлю MP3-файл", "Merger": "Собираю видео",
                  "EmbedThumbnail": "Добавляю обложку"}
         pp = d.get("postprocessor")
@@ -471,6 +482,7 @@ class Engine:
 
     # --- ffmpeg без перекодирования
     def _ffmpeg(self, *args):
+        self._check_cancel()
         res = subprocess.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", *args],
                              capture_output=True, text=True)
         if res.returncode != 0:
@@ -541,7 +553,7 @@ class Engine:
         try:
             with open(src, "rb") as fi, open(tmp, "wb") as fo:
                 while True:
-                    if self.cancel.is_set():
+                    if self._cancel_ev().is_set():
                         raise Cancelled()
                     buf = fi.read(1024 * 1024)
                     if not buf:
@@ -612,6 +624,13 @@ def external_volumes():
             except OSError:
                 pass
     return found
+
+
+def kill_helpers():
+    """Сразу останавливает наши ffmpeg/ffprobe/deno (перекодирование MP3, склейка видео, разгадка YouTube).
+    Трогаем только процессы, запущенные самой программой."""
+    subprocess.run(["/usr/bin/pkill", "-9", "-P", str(os.getpid()), "^(ffmpeg|ffprobe|deno)$"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def notify(title, text):

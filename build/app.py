@@ -18,7 +18,7 @@ from datetime import datetime
 import urllib.request
 
 APP_NAME = "YouTube Загрузчик"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YouTube Downloader")
 SETTINGS_PATH = os.path.join(SUPPORT_DIR, "settings.json")
 WORK_DIR = os.path.expanduser("~/Library/Caches/YouTube Downloader/work")
@@ -171,6 +171,7 @@ class Controller:
         self.volumes = []
         self.app_update = None
         self.ticker_gen = 0
+        self.queue_gen = 0              # номер текущего запуска очереди; после «Отменить» растёт
         self.current = {"pct": 0, "text": "", "busy": False, "indeterminate": False}
         self.last_push = 0.0
         self.rescued = []               # готовые файлы, которые не записались на отключённые наушники
@@ -308,8 +309,6 @@ class Controller:
             os.makedirs(folder, exist_ok=True)
         except OSError as e:
             return {"error": f"Не могу создать папку: {e}"}
-        if self.cancel.is_set() and self.queue_running:
-            return {"error": "Секунду — останавливаю предыдущие загрузки"}
         mode = self.settings["mode"]
         labels = list(labels or [])
         jobs = []
@@ -331,13 +330,16 @@ class Controller:
             self.cancel.clear()
             self.batch = {"saved": [], "existing": 0, "failed": 0}
             self.set_current(0, "Открываю ссылку…", busy=True)
-            threading.Thread(target=self.run_queue, daemon=True).start()
+            threading.Thread(target=self.run_queue, args=(self.queue_gen,), daemon=True).start()
         self.push("state", self.state())
         return {"ok": True, "added": len(jobs)}
 
-    def run_queue(self):
+    def run_queue(self, gen):
+        threading.current_thread().ytz_gen = gen
         while True:
             with self.lock:
+                if gen != self.queue_gen:
+                    return              # очередь остановили кнопкой «Отменить»
                 if self.cancel.is_set():
                     for j in self.pending:
                         self.item(j.id, status="cancelled", note="отменено")
@@ -355,6 +357,8 @@ class Controller:
             except Exception as e:  # noqa: BLE001
                 job.last_error = engine.explain_error(str(e))
                 code, saved, existing, rescued = 1, [], [], []
+            if gen != self.queue_gen:
+                return                  # отменили, пока скачивалось: результат не нужен
             self.stop_ticker()
             self.job_done(job, code, saved, existing, rescued)
         self.finish()
@@ -453,7 +457,27 @@ class Controller:
             self.toast(f"Убрала лишние файлы от прерванных загрузок: {n} (в Корзину)", "ok")
 
     def stop(self):
-        if self.queue_running or self.task:
+        """«Отменить» — останавливаем сразу: окно больше не ждёт, пока yt-dlp сам заметит отмену."""
+        if self.queue_running:
+            with self.lock:
+                self.queue_gen += 1                 # старая загрузка дальше ничего не покажет и не сохранит
+                self.cancel.set()                   # её флаг — она бросит работу при первой возможности
+                self.cancel = threading.Event()     # новый флаг для следующих загрузок
+                self.engine.cancel = self.cancel
+                dropped = list(self.pending)
+                self.pending.clear()
+                job = getattr(self, "cur_job", None)
+                self.queue_running = False
+            self.stop_ticker()
+            engine.kill_helpers()                   # перекодирование MP3 / склейку видео — прямо сейчас
+            for j in ([job] if job else []) + dropped:
+                self.item(j.id, status="cancelled", note="остановлено")
+            n = len((self.batch or {}).get("saved", []))
+            self.current = {"pct": 0, "busy": False, "indeterminate": False, "done": True, "ok": False,
+                            "cancelled": True,
+                            "text": f"Успело сохраниться: {n}" if n else "Ничего не сохранено"}
+            self.push("state", self.state())
+        elif self.task:
             self.cancel.set()
             self.set_current(self.current.get("pct", 0), "Останавливаю…", busy=True)
 
@@ -463,6 +487,9 @@ class Controller:
 
     # ---------- события движка ----------
     def on_engine(self, kind, data):
+        gen = getattr(threading.current_thread(), "ytz_gen", None)
+        if gen is not None and gen != self.queue_gen:
+            return      # сообщения от уже отменённой загрузки
         if kind == "progress":
             self.stop_ticker()
             pct, action, detail, stage, title = data
@@ -830,6 +857,50 @@ def install_cmd_keys(c):
     AppHelper.callAfter(install)
 
 
+DRAG_STRIP = 30   # верхняя полоса окна (в точках), за которую окно можно таскать
+
+
+def style_window(c):
+    """Окно как у приложений Apple: без серой полосы заголовка, кнопки окна лежат прямо на левой панели.
+    Таскать окно — за верхний край, двойной щелчок там — развернуть."""
+    import AppKit
+    from PyObjCTools import AppHelper
+    if not c.window.events.shown.wait(15):
+        return
+
+    def apply():
+        w = c.window.native
+        if w is None:
+            return
+        w.setStyleMask_(w.styleMask() | AppKit.NSWindowStyleMaskFullSizeContentView)
+        w.setTitlebarAppearsTransparent_(True)
+        w.setTitleVisibility_(AppKit.NSWindowTitleHidden)
+        buttons = [w.standardWindowButton_(b) for b in (AppKit.NSWindowCloseButton,
+                   AppKit.NSWindowMiniaturizeButton, AppKit.NSWindowZoomButton)]
+
+        def on_mouse_down(event):
+            if event.window() is not w:
+                return event
+            pt = event.locationInWindow()
+            height = w.contentView().frame().size.height
+            if height - pt.y > DRAG_STRIP:
+                return event
+            for b in buttons:   # кнопки окна должны нажиматься как обычно
+                if b is not None:
+                    f = b.convertRect_toView_(b.bounds(), None)
+                    if f.origin.x - 4 <= pt.x <= f.origin.x + f.size.width + 4:
+                        return event
+            if event.clickCount() == 2:
+                w.performZoom_(None)
+            else:
+                w.performWindowDragWithEvent_(event)
+            return None
+
+        c._drag_monitor = AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+            AppKit.NSEventMaskLeftMouseDown, on_mouse_down)
+    AppHelper.callAfter(apply)
+
+
 def run_window():
     c = Controller()
     with open(os.path.join(ui_dir(), "index.html"), encoding="utf-8") as f:
@@ -839,6 +910,7 @@ def run_window():
 
     def on_start():
         install_cmd_keys(c)
+        threading.Thread(target=style_window, args=(c,), daemon=True).start()
         engine.cleanup_work(WORK_DIR)
         threading.Thread(target=c.watch_volumes, daemon=True).start()
         if selfupdate.current_app_path():
