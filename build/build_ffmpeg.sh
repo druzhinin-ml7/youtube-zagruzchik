@@ -25,7 +25,7 @@ cd "$ROOT/src"/ffmpeg-*
   --enable-encoder=libmp3lame,mjpeg,png \
   --enable-parser=aac,opus,vorbis,mpegaudio,mjpeg,png,webp,flac,h264,hevc,vp8,vp9,av1 \
   --enable-bsf=mjpeg2jpeg,aac_adtstoasc,vp9_superframe,vp9_superframe_split,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata,av1_frame_merge,av1_frame_split \
-  --enable-filter=aresample,aformat,anull,null,format,scale,crop,copy
+  --enable-filter=aresample,aformat,anull,null,format,scale,crop,copy,loudnorm,volume,atrim,asetpts
 make -j"$JOBS"
 cp ffmpeg ffprobe "$PREFIX/"
 strip "$PREFIX/ffmpeg" "$PREFIX/ffprobe"
