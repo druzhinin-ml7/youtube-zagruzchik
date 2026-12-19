@@ -11,6 +11,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import time
 import unicodedata
 import uuid
 from dataclasses import dataclass
@@ -114,6 +115,7 @@ class Job:
     clean: bool = True        # убрать хэштеги/эмодзи из названий
     cut_start: float = None
     cut_end: float = None
+    label: str = ""           # название для списка (если известно заранее, например из поиска)
 
     @property
     def ext(self):
@@ -157,6 +159,53 @@ def build_args(job, ffmpeg_dir, deno, workdir):
 
 # ---------------------------------------------------------------- сообщения yt-dlp
 
+ERRORS_RU = [
+    (r"Private video|This video is private", "Это закрытое (приватное) видео — автор не разрешил его смотреть, скачать нельзя."),
+    (r"confirm your age|age-restricted|inappropriate for some users",
+     "Видео с ограничением 18+: YouTube пускает к нему только после входа в аккаунт — скачать не получится."),
+    (r"not a bot|confirm you.re not a bot",
+     "YouTube решил, что качает робот, и временно не отдаёт видео. Подождите 10–15 минут или нажмите «Обновить» внизу слева."),
+    (r"members[- ]only|Join this channel|available to this channel's members",
+     "Видео только для платных подписчиков канала — скачать нельзя."),
+    (r"copyright|blocked it on copyright grounds", "Видео заблокировано правообладателем — скачать нельзя."),
+    (r"not available in your country|geo.?restrict|uploader has not made this video available",
+     "Видео недоступно в нашей стране."),
+    (r"Premieres in|Premiere will begin|live event will begin|This live event will",
+     "Это видео ещё не вышло (премьера или трансляция начнётся позже). Попробуйте после начала."),
+    (r"is live|live stream|livestream is", "Сейчас идёт прямая трансляция — скачать можно будет, когда она закончится."),
+    (r"Video unavailable|This video has been removed|account associated with this video has been terminated|"
+     r"This video is no longer available|does not exist",
+     "Видео недоступно — его удалили или закрыли. Проверьте ссылку, открыв её в браузере."),
+    (r"Requested format is not available|No video formats found",
+     "У этого видео нет нужного качества. Выберите другое качество в «Настройках» и попробуйте снова."),
+    (r"HTTP Error 429|Too Many Requests",
+     "YouTube временно ограничил скачивание (слишком много запросов). Подождите 10–15 минут и попробуйте снова."),
+    (r"HTTP Error 403|Forbidden",
+     "YouTube не отдал файл (ошибка 403). Нажмите «Обновить» внизу слева и попробуйте ещё раз."),
+    (r"Unsupported URL|is not a valid URL|no suitable extractor",
+     "Это не похоже на ссылку на видео. Скопируйте ссылку из адресной строки браузера или кнопкой «Поделиться» на YouTube."),
+    (r"Unable to download webpage|urlopen error|Temporary failure in name resolution|Name or service not known|"
+     r"timed out|Connection reset|Network is unreachable|nodename nor servname|Failed to resolve|"
+     r"Connection refused|RemoteDisconnected|IncompleteRead|ssl",
+     "Нет связи с YouTube. Проверьте, работает ли интернет (откройте любой сайт), и попробуйте снова."),
+    (r"No space left on device|Errno 28", "На диске Mac закончилось место — удалите ненужные файлы и попробуйте снова."),
+    (r"Signature extraction failed|nsig|Unable to extract|player response|Some formats may be missing",
+     "YouTube что-то поменял у себя. Нажмите «Обновить» внизу слева (обновить загрузчик) и попробуйте снова."),
+    (r"ffmpeg|Postprocessing|Conversion failed",
+     "Файл скачался, но не получилось его обработать. Попробуйте ещё раз или выберите другое качество."),
+]
+
+
+def explain_error(msg):
+    """Английское сообщение yt-dlp → понятное объяснение на русском."""
+    text = re.sub(r"^(ERROR:\s*)?(\[[^\]]+\]\s*)?([\w-]{11}:\s*)?", "", (msg or "").strip())
+    for pattern, ru in ERRORS_RU:
+        if re.search(pattern, text, re.I):
+            return ru
+    short = text if len(text) < 160 else text[:157] + "…"
+    return f"Не получилось скачать. Подробности: {short}"
+
+
 class Logger:
     def __init__(self, emit):
         self.emit = emit
@@ -168,12 +217,10 @@ class Logger:
         pass
 
     def warning(self, msg):
-        if "JavaScript runtime" in msg or "Unknown codec" in msg:
-            return
-        self.emit("log", "⚠ " + msg)
+        pass  # предупреждения yt-dlp пользователю не нужны
 
     def error(self, msg):
-        self.emit("log", "✗ " + msg.replace("ERROR: ", ""))
+        self.emit("error", explain_error(msg))
 
 
 class _Capture(PostProcessor):
@@ -210,6 +257,24 @@ class DeliverError(Exception):
     pass
 
 
+class DeviceGone(Exception):
+    """Наушники/флешку отключили, пока шла запись."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.name = name
+
+
+def volume_of(folder):
+    parts = os.path.normpath(folder).split(os.sep)
+    return os.sep.join(parts[:3]) if len(parts) >= 3 and parts[1] == "Volumes" else None
+
+
+def volume_missing(folder):
+    vol = volume_of(folder)
+    return vol is not None and not os.path.ismount(vol)
+
+
 # ---------------------------------------------------------------- исполнитель
 
 class Engine:
@@ -242,10 +307,12 @@ class Engine:
 
     # --- одно задание
     def run(self, job):
-        """Возвращает (код, [(путь, название, url)], [уже были])."""
+        """Возвращает (код, [(путь, название, url)], [уже были], [спасённые]).
+        «Спасённые» — готовые файлы, которые не удалось записать, потому что отключили наушники:
+        они лежат во временной папке и ждут, куда их сохранить (см. deliver_rescued)."""
         work = os.path.join(self.work_root, uuid.uuid4().hex[:8])
         os.makedirs(work, exist_ok=True)
-        captured, existing = [], []
+        captured, existing, rescued = [], [], []
         try:
             opts = yt_dlp.parse_options(build_args(job, self.ffmpeg_dir, self.deno, work)).ydl_opts
             opts.update({
@@ -271,17 +338,48 @@ class Engine:
                     final = self._finish_item(job, item, work, existing)
                 except (Cancelled, DownloadCancelled):
                     raise
+                except DeviceGone as e:
+                    rescued.append(self._rescue(item, job, e.name))
+                    continue
+                except OSError as e:
+                    if volume_missing(job.folder):
+                        rescued.append(self._rescue(item, job, os.path.basename(volume_of(job.folder))))
+                        continue
+                    self.emit("error", f"Не получилось сохранить «{item['title']}»: {e.strerror or e}")
+                    code = code or 1
+                    continue
                 except Exception as e:  # noqa: BLE001
-                    self.emit("log", f"✗ «{item['title']}»: {e}")
+                    self.emit("error", f"Не получилось обработать «{item['title']}»: {e}")
                     code = code or 1
                     continue
                 if final:
                     saved.append((final, item["title"], item["url"] or job.url))
-            return code, saved, existing
+            return code, saved, existing, rescued
         except (DownloadCancelled, Cancelled):
-            return -1, [], existing
+            return -1, [], existing, rescued
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    def _rescue(self, item, job, name):
+        """Переносим готовые файлы задания в «спасённые», чтобы не потерять скачанное."""
+        src = item.get("_outputs") or [item["path"]]
+        box = os.path.join(os.path.dirname(self.work_root), "rescued", uuid.uuid4().hex[:8])
+        os.makedirs(box, exist_ok=True)
+        files = []
+        for p in src:
+            if os.path.exists(p):
+                dest = os.path.join(box, os.path.basename(p))
+                shutil.move(p, dest)
+                files.append(dest)
+        return {"title": item["title"], "url": item["url"] or job.url, "files": files,
+                "subdir": item.get("_subdir"), "suffix": item.get("_suffix", ""), "device": name,
+                "box": box}
+
+    def deliver_rescued(self, r, folder, existing=None):
+        """Сохранить «спасённые» файлы в выбранную папку."""
+        final = self._deliver(r["files"], folder, r["subdir"], r["suffix"], existing if existing is not None else [])
+        shutil.rmtree(r["box"], ignore_errors=True)
+        return final
 
     def _finish_item(self, job, item, work, existing):
         """Отрезок → треки по главам → копирование в выбранную папку."""
@@ -302,6 +400,9 @@ class Engine:
         if job.has_cut:
             end = fmt_time(job.cut_end) if job.cut_end else "конец"
             suffix = f" ({fmt_time(job.cut_start or 0)}–{end})".replace(":", ".")
+        item["_outputs"], item["_subdir"], item["_suffix"] = outputs, subdir, suffix
+        if volume_missing(job.folder):
+            raise DeviceGone(os.path.basename(volume_of(job.folder)))
         try:
             return self._deliver(outputs, job.folder, subdir, suffix, existing)
         except DeliverError as e:
@@ -322,21 +423,17 @@ class Engine:
         info = d.get("info_dict") or {}
         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
         pct = d.get("downloaded_bytes", 0) / total * 100 if total else 0
-        idx, n = info.get("playlist_index"), info.get("n_entries")
-        prefix = f"[{idx}/{n}] " if idx and n else ""
-        part = ""
+        action = "Скачиваю"
         if info.get("requested_formats"):
-            part = " (звук)" if info.get("vcodec") == "none" else " (видео)"
-        speed = d.get("speed")
+            action = "Скачиваю звук" if info.get("vcodec") == "none" else "Скачиваю видео"
         eta = d.get("eta")
-        tail = f" · осталось ~{fmt_time(eta)}" if eta else ""
-        if speed:
-            tail = f" · {fmt_size(speed)}/с" + tail
-        self.emit("progress", (pct, f"{prefix}Скачиваю{part}: {info.get('title', '')} — {pct:.0f}%{tail}"))
+        tail = f"Осталось примерно {fmt_time(eta)}" if eta and eta > 3 else ""
+        # (проценты, что делаю, подробности, этап, название)
+        self.emit("progress", (pct, action, tail, "dl", info.get("title") or ""))
 
     # --- yt-dlp: этапы обработки (для MP3 считаем проценты по размеру файла)
     def _on_pp(self, d, job):
-        names = {"ExtractAudio": "Конвертирую в MP3", "Merger": "Соединяю видео и звук",
+        names = {"ExtractAudio": "Готовлю MP3-файл", "Merger": "Собираю видео",
                  "EmbedThumbnail": "Добавляю обложку"}
         pp = d.get("postprocessor")
         msg = names.get(pp)
@@ -353,8 +450,6 @@ class Engine:
         if pp == "ExtractAudio" and src and info.get("duration") and job.kbps:
             watch = os.path.splitext(src)[0] + ".mp3"
             expected = info["duration"] * job.kbps * 1000 / 8
-            if job.loud:
-                msg += " с выравниванием громкости"
         self.emit("pp_start", (msg, watch, expected))
 
     def _skip_existing(self, ydl, job, existing):
@@ -398,7 +493,7 @@ class Engine:
         outputs = []
         for i, ch in enumerate(chapters, 1):
             self._check_cancel()
-            self.emit("progress", ((i - 1) / n * 100, f"Делю на треки… {i}/{n}"))
+            self.emit("progress", ((i - 1) / n * 100, "Делю на песни", f"Песня {i} из {n}", "conv", None))
             title = (ch.get("title") or "").strip()
             title = clean_text(title) if clean and title else (title or f"Трек {i}")
             dest = os.path.join(out_dir, f"{i:02d} - {safe_name(title, 90)}.mp3")
@@ -410,7 +505,7 @@ class Engine:
                          "-metadata", f"title={title}", "-metadata", f"track={i}/{n}",
                          "-metadata", f"album={album}", dest)
             outputs.append(dest)
-        self.emit("progress", (100, f"Разделено на {n} треков"))
+        self.emit("progress", (100, "Делю на песни", f"Готово: {n} песен", "conv", None))
         return outputs
 
     # --- доставка в выбранную папку
@@ -454,13 +549,15 @@ class Engine:
                     fo.write(buf)
                     done += len(buf)
                     pct = done / total * 100 if total else 100
-                    self.emit("progress", (pct, f"Сохраняю в «{label}»… {pct:.0f}%"))
+                    self.emit("progress", (pct, f"Записываю на «{label}»", "", "write", None))
             os.replace(tmp, dest)
-        except BaseException:
+        except BaseException as e:
             try:
                 os.remove(tmp)
             except OSError:
                 pass
+            if isinstance(e, OSError) and volume_missing(dest):
+                raise DeviceGone(os.path.basename(volume_of(dest))) from e
             raise
         return done
 
@@ -526,3 +623,64 @@ def notify(title, text):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     subprocess.Popen(["/usr/bin/afplay", "/System/Library/Sounds/Glass.aiff"],
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------- уборка
+
+LEFTOVER_EXT = {".webm", ".m4a", ".opus", ".jpg", ".jpeg", ".webp", ".png", ".mkv", ".part", ".ytdl"}
+
+
+def scan_leftovers(folder):
+    """Остатки прерванных загрузок старых версий: «Песня.webm», «Песня.jpg» рядом с «Песня.mp3»,
+    а также недокачанные *.part / *.ytdl / *.temp.*. Возвращает [(путь, размер)]."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    finished = {os.path.splitext(n)[0] for n in names if n.lower().endswith((".mp3", ".mp4"))}
+    found = []
+    for n in names:
+        base, ext = os.path.splitext(n)
+        ext = ext.lower()
+        junk = ext in (".part", ".ytdl") or ".temp." in n or base.endswith(".temp")
+        if not junk and ext in LEFTOVER_EXT:
+            stem = re.sub(r"\.f\d+$", "", base)  # «Песня.f251.webm»
+            junk = base in finished or stem in finished
+        if junk:
+            path = os.path.join(folder, n)
+            if os.path.isfile(path):
+                try:
+                    found.append((path, os.path.getsize(path)))
+                except OSError:
+                    pass
+    return found
+
+
+def move_to_trash(paths):
+    """В Корзину (не навсегда) — через Finder-совместимый вызов macOS."""
+    from Foundation import NSFileManager, NSURL
+    fm = NSFileManager.defaultManager()
+    moved = 0
+    for p in paths:
+        ok, _, _ = fm.trashItemAtURL_resultingItemURL_error_(NSURL.fileURLWithPath_(p), None, None)
+        moved += bool(ok)
+    return moved
+
+
+def cleanup_work(work_root, older_than=12 * 3600):
+    """Удаляет временные папки заданий, брошенные при аварийном закрытии программы."""
+    now = time.time()
+    try:
+        entries = os.listdir(work_root)
+    except OSError:
+        return
+    for n in entries:
+        path = os.path.join(work_root, n)
+        try:
+            if now - os.path.getmtime(path) > older_than:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+        except OSError:
+            pass

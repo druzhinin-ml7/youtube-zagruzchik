@@ -16,6 +16,7 @@ venv/bin/pyinstaller --noconfirm --clean --windowed --name "$NAME" \
   --osx-bundle-identifier local.youtube-downloader --icon "$H/icon/app.icns" --target-arch arm64 \
   --add-binary "$H/deps/ffmpeg:bin" --add-binary "$H/deps/ffprobe:bin" --add-binary "$H/deps/deno:bin" \
   --collect-all yt_dlp_ejs --collect-submodules yt_dlp --collect-data certifi \
+  --add-data "$H/ui:ui" --hidden-import webview.platforms.cocoa --exclude-module tkinter \
   --workpath pyi --specpath pyi --distpath dist app.py
 
 # номер версии в Info.plist (виден в Finder → «Свойства»), затем заново подписываем

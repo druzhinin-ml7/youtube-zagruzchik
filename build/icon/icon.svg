@@ -1,11 +1,37 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ff4b4b"/><stop offset="1" stop-color="#c4161c"/>
+    <linearGradient id="bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#4a4f59"/>
+      <stop offset="0.38" stop-color="#33373f"/>
+      <stop offset="0.7" stop-color="#25282e"/>
+      <stop offset="1" stop-color="#18191d"/>
     </linearGradient>
+    <radialGradient id="hi" cx="0.12" cy="0" r="0.9">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="lo" cx="1" cy="1" r="0.75">
+      <stop offset="0" stop-color="#ff6440" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#ff6440" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="2.6" fill="#ffffff" fill-opacity="0.13"/>
+    </pattern>
+    <linearGradient id="band" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0.35" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="0.75" stop-color="#fff" stop-opacity="1"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="m"><rect x="100" y="100" width="824" height="824" fill="url(#band)"/></mask>
+    <clipPath id="c"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
   </defs>
-  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
-  <path d="M512 250 v330" stroke="#fff" stroke-width="88" stroke-linecap="round"/>
-  <path d="M352 440 L512 600 L672 440" fill="none" stroke="#fff" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
+  <g clip-path="url(#c)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#bg)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#lo)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#hi)"/>
+    <rect x="100" y="100" width="824" height="824" fill="url(#dots)" mask="url(#m)"/>
+  </g>
+  <path d="M512 250 v330" stroke="#ff6a47" stroke-width="88" stroke-linecap="round"/>
+  <path d="M352 440 L512 600 L672 440" fill="none" stroke="#ff6a47" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
   <rect x="300" y="700" width="424" height="76" rx="38" fill="#fff"/>
 </svg>

@@ -18,7 +18,7 @@ from datetime import datetime
 import urllib.request
 
 APP_NAME = "YouTube Загрузчик"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YouTube Downloader")
 SETTINGS_PATH = os.path.join(SUPPORT_DIR, "settings.json")
 WORK_DIR = os.path.expanduser("~/Library/Caches/YouTube Downloader/work")
@@ -43,8 +43,7 @@ def _load_yt_dlp():
 _load_yt_dlp()
 import yt_dlp  # noqa: E402
 
-import tkinter as tk  # noqa: E402
-from tkinter import filedialog, messagebox, ttk  # noqa: E402
+import webview  # noqa: E402
 
 import engine  # noqa: E402
 import selfupdate  # noqa: E402
@@ -65,11 +64,15 @@ HISTORY_PATH = os.path.join(SUPPORT_DIR, "history.json")
 HISTORY_MAX = 500
 
 MODES = {
-    "Музыка (MP3)": {"ext": "mp3", "qualities": engine.QUALITIES_MP3,
-                     "folder": os.path.expanduser("~/Music/YouTube MP3")},
-    "Видео (MP4)": {"ext": "mp4", "qualities": engine.QUALITIES_MP4,
-                    "folder": os.path.expanduser("~/Movies/YouTube")},
+    "mp3": {"qualities": engine.QUALITIES_MP3, "folder": os.path.expanduser("~/Music/YouTube MP3")},
+    "mp4": {"qualities": engine.QUALITIES_MP4, "folder": os.path.expanduser("~/Movies/YouTube")},
 }
+OLD_MODE_NAMES = {"Музыка (MP3)": "mp3", "Видео (MP4)": "mp4"}
+
+
+def ui_dir():
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, "ui")
 
 
 def load_settings():
@@ -150,259 +153,438 @@ def save_history(items):
         pass
 
 
-# ---------------------------------------------------------------- окно
+# ---------------------------------------------------------------- связь окна и движка
 
-class App:
-    def __init__(self, root):
-        self.root = root
-        self.events = queue.Queue()
-        self.cancel = threading.Event()
+class Controller:
+    """Вся логика программы. Окно (ui/index.html) зовёт методы Api, а сюда приходят события движка."""
+
+    def __init__(self):
+        self.window = None
         self.lock = threading.Lock()
-        self.pending = collections.deque()      # очередь заданий
-        self.queue_running = False              # идёт ли обработка очереди
-        self.task = None                        # обновление yt-dlp / программы
-        self.batch_total = self.batch_done = 0
-        self.batch_saved, self.batch_existing, self.batch_failed = [], [], 0
-        self.cur_prefix = ""
+        self.cancel = threading.Event()
+        self.pending = collections.deque()
+        self.items = []                 # очередь для показа: {id, label, status, note}
+        self.next_id = 1
+        self.queue_running = False
+        self.task = None                # "ytdlp" | "app" — обновления
+        self.batch = None
         self.volumes = []
-        self.settings = load_settings()
-        self.history = load_history()
-        self.engine = engine.Engine(FFMPEG_DIR, DENO, WORK_DIR, self.emit, self.cancel)
-
-        root.title(APP_NAME)
-        root.minsize(660, 640)
-
-        frm = ttk.Frame(root, padding=(16, 12, 16, 10))
-        frm.pack(fill="both", expand=True)
-        frm.columnconfigure(0, weight=1)
-        r = 0
-
-        # режим + история
-        top = ttk.Frame(frm)
-        top.grid(row=r, column=0, sticky="ew", pady=(0, 10)); r += 1
-        self.mode = tk.StringVar(value=self.settings.get("mode", next(iter(MODES))))
-        if self.mode.get() not in MODES:
-            self.mode.set(next(iter(MODES)))
-        for m in MODES:
-            ttk.Radiobutton(top, text=m, value=m, variable=self.mode,
-                            command=self.on_mode).pack(side="left", padx=(0, 18))
-        ttk.Button(top, text="История", command=self.show_history).pack(side="right")
-
-        # ссылки / поиск
-        ttk.Label(frm, text="Ссылки (можно несколько — каждая с новой строки) или название песни для поиска:"
-                  ).grid(row=r, column=0, sticky="w"); r += 1
-        links = ttk.Frame(frm)
-        links.grid(row=r, column=0, sticky="ew", pady=(4, 10)); r += 1
-        links.columnconfigure(0, weight=1)
-        self.links = tk.Text(links, height=3, wrap="char", font=("Helvetica", 13), undo=True,
-                             relief="solid", borderwidth=1, highlightthickness=0)
-        self.links.grid(row=0, column=0, rowspan=2, sticky="ew")
-        self.links.bind("<Return>", self.on_return)
-        self.links.bind("<KP_Enter>", self.on_return)
-        ttk.Button(links, text="Вставить", command=self.paste).grid(row=0, column=1, sticky="ew", padx=(8, 0))
-        ttk.Button(links, text="Найти…", command=self.search_from_box).grid(row=1, column=1, sticky="ew",
-                                                                           padx=(8, 0), pady=(4, 0))
-
-        # качество / плейлист
-        opts = ttk.Frame(frm)
-        opts.grid(row=r, column=0, sticky="ew"); r += 1
-        ttk.Label(opts, text="Качество:").pack(side="left")
-        self.quality = tk.StringVar()
-        self.quality_box = ttk.Combobox(opts, textvariable=self.quality, state="readonly", width=22)
-        self.quality_box.pack(side="left", padx=(8, 16))
-        self.playlist = tk.BooleanVar(value=False)
-        ttk.Checkbutton(opts, text="Весь плейлист (с номерами 01, 02…)", variable=self.playlist).pack(side="left")
-
-        # дополнительные настройки
-        extra = ttk.Frame(frm)
-        extra.grid(row=r, column=0, sticky="ew", pady=(8, 0)); r += 1
-        self.split = tk.BooleanVar(value=self.settings.get("split", False))
-        self.loud = tk.BooleanVar(value=self.settings.get("loud", False))
-        self.clean = tk.BooleanVar(value=self.settings.get("clean", True))
-        self.split_cb = ttk.Checkbutton(extra, text="Делить микс на треки по главам", variable=self.split,
-                                        command=self.remember)
-        self.split_cb.grid(row=0, column=0, sticky="w", padx=(0, 16))
-        self.loud_cb = ttk.Checkbutton(extra, text="Одинаковая громкость", variable=self.loud,
-                                       command=self.remember)
-        self.loud_cb.grid(row=0, column=1, sticky="w", padx=(0, 16))
-        ttk.Checkbutton(extra, text="Чистые названия (без #хэштегов и эмодзи)", variable=self.clean,
-                        command=self.remember).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-
-        cut = ttk.Frame(frm)
-        cut.grid(row=r, column=0, sticky="ew", pady=(8, 0)); r += 1
-        ttk.Label(cut, text="Только отрезок:  с").pack(side="left")
-        self.cut_from = tk.StringVar()
-        self.cut_to = tk.StringVar()
-        ttk.Entry(cut, textvariable=self.cut_from, width=8).pack(side="left", padx=6)
-        ttk.Label(cut, text="до").pack(side="left")
-        ttk.Entry(cut, textvariable=self.cut_to, width=8).pack(side="left", padx=6)
-        ttk.Label(cut, text="например 1:30 и 4:05 · пусто = целиком", foreground="#888").pack(side="left", padx=6)
-
-        # папка
-        folder_row = ttk.Frame(frm)
-        folder_row.grid(row=r, column=0, sticky="ew", pady=(10, 0)); r += 1
-        folder_row.columnconfigure(1, weight=1)
-        ttk.Label(folder_row, text="Папка:").grid(row=0, column=0, sticky="w")
-        self.folder = tk.StringVar()
-        ttk.Label(folder_row, textvariable=self.folder, foreground="#666").grid(row=0, column=1, sticky="w", padx=8)
-        ttk.Button(folder_row, text="Изменить…", command=self.choose_folder).grid(row=0, column=2)
-
-        # наушники / флешки
-        self.vol_frame = ttk.Frame(frm)
-        self.vol_frame.grid(row=r, column=0, sticky="ew", pady=(6, 0)); r += 1
-
-        # кнопки
-        btns = ttk.Frame(frm)
-        btns.grid(row=r, column=0, sticky="ew", pady=(12, 0)); r += 1
-        self.go_btn = ttk.Button(btns, text="⬇  Скачать", command=self.start)
-        self.go_btn.pack(side="left")
-        self.stop_btn = ttk.Button(btns, text="Отмена", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=8)
-        self.queue_lbl = ttk.Label(btns, text="", foreground="#666")
-        self.queue_lbl.pack(side="left", padx=4)
-        ttk.Button(btns, text="Открыть папку", command=self.open_folder).pack(side="right")
-        self.upd_btn = ttk.Button(btns, text="Обновить загрузчик", command=self.update)
-        self.upd_btn.pack(side="right", padx=8)
-
-        self.status = tk.StringVar(value="Вставь ссылку (или напиши название) и нажми «Скачать».")
-        ttk.Label(frm, textvariable=self.status, wraplength=620).grid(row=r, column=0, sticky="w", pady=(12, 4))
-        r += 1
-        self.bar = ttk.Progressbar(frm, mode="determinate", maximum=100)
-        self.bar.grid(row=r, column=0, sticky="ew"); r += 1
-
-        self.log = tk.Text(frm, height=7, wrap="word", state="disabled",
-                           font=("Menlo", 11), relief="flat", background="#f4f4f4")
-        self.log.grid(row=r, column=0, sticky="nsew", pady=(10, 0))
-        frm.rowconfigure(r, weight=1); r += 1
-
-        bottom = ttk.Frame(frm)
-        bottom.grid(row=r, column=0, sticky="ew", pady=(6, 0))
-        self.app_upd_btn = ttk.Button(bottom, command=self.update_app)  # покажется, если есть новая версия
         self.app_update = None
-        ttk.Label(bottom, text=f"Версия {APP_VERSION} · yt-dlp {yt_dlp.version.__version__}",
-                  foreground="#999").pack(side="right")
+        self.ticker_gen = 0
+        self.current = {"pct": 0, "text": "", "busy": False, "indeterminate": False}
+        self.last_push = 0.0
+        self.rescued = []               # готовые файлы, которые не записались на отключённые наушники
+        self.rescue_wait = False        # ждём, пока наушники подключат обратно
+        self.settings = self._migrate(load_settings())
+        self.history = load_history()
+        self.engine = engine.Engine(FFMPEG_DIR, DENO, WORK_DIR, self.on_engine, self.cancel)
 
-        self.on_mode()
-        # ⌘V/⌘C/⌘X/⌘A на русской раскладке: Tk видит там «м», «с», «ч», «ф»
-        root.bind_all("<Command-Key>", self.cmd_key, add="+")
-        self.links.focus_set()
-        if selfupdate.current_app_path():
-            threading.Thread(target=self.check_app_update, daemon=True).start()
-        threading.Thread(target=self.watch_volumes, daemon=True).start()
-        root.after(100, self.poll)
+    # ---------- настройки ----------
+    @staticmethod
+    def _migrate(st):
+        """Настройки версий ≤1.2 хранились с ключами «Музыка (MP3)»."""
+        for old, new in OLD_MODE_NAMES.items():
+            for key in ("quality", "folder"):
+                if f"{key}:{old}" in st and f"{key}:{new}" not in st:
+                    st[f"{key}:{new}"] = st.pop(f"{key}:{old}")
+        st["mode"] = OLD_MODE_NAMES.get(st.get("mode"), st.get("mode"))
+        if st.get("mode") not in MODES:
+            st["mode"] = "mp3"
+        return st
 
-    # ---------- общие мелочи ----------
-    def emit(self, kind, data):
-        self.events.put((kind, data))
+    def opt(self, key, mode=None):
+        st = self.settings
+        mode = mode or st["mode"]
+        if key == "quality":
+            q = st.get(f"quality:{mode}")
+            return q if q in MODES[mode]["qualities"] else MODES[mode]["qualities"][0]
+        if key == "folder":
+            return st.get(f"folder:{mode}") or MODES[mode]["folder"]
+        defaults = {"split": False, "loud": False, "clean": True, "playlist": False}
+        return st.get(key, defaults.get(key))
 
-    def on_mode(self):
-        m = self.mode.get()
-        qs = MODES[m]["qualities"]
-        self.quality_box["values"] = qs
-        saved_q = self.settings.get(f"quality:{m}")
-        self.quality.set(saved_q if saved_q in qs else qs[0])
-        self.folder.set(self.settings.get(f"folder:{m}", MODES[m]["folder"]))
-        mp3 = MODES[m]["ext"] == "mp3"
-        for cb in (self.split_cb, self.loud_cb):
-            cb.configure(state="normal" if mp3 else "disabled")
-        self.render_volumes()
+    def set_opt(self, key, value):
+        st = self.settings
+        if key in ("quality", "folder"):
+            st[f"{key}:{st['mode']}"] = value
+        elif key == "mode" and value in MODES:
+            st["mode"] = value
+        elif key in ("split", "loud", "clean", "playlist"):
+            st[key] = bool(value)
+        elif key == "theme" and value in ("light", "dark"):
+            st["theme"] = value
+        save_settings(st)
+        self.push("state", self.state())
 
-    def remember(self):
-        m = self.mode.get()
-        self.settings.update({"mode": m, f"quality:{m}": self.quality.get(), f"folder:{m}": self.folder.get(),
-                              "split": self.split.get(), "loud": self.loud.get(), "clean": self.clean.get()})
-        save_settings(self.settings)
-
-    CMD_KEYS = {
-        "cyrillic_em": "<<Paste>>", "cyrillic_es": "<<Copy>>",
-        "cyrillic_che": "<<Cut>>", "cyrillic_ef": "select_all",
-    }
-
-    def cmd_key(self, event):
-        key = event.keysym.lower()
-        action = self.CMD_KEYS.get(key)
-        if key == "a":
-            action = "select_all"  # в Tk ⌘A по умолчанию не выделяет текст
-        w = event.widget
-        if not action or not isinstance(w, (tk.Entry, ttk.Entry, tk.Text)):
-            return None
-        if action == "select_all":
-            if isinstance(w, tk.Text):
-                w.tag_add("sel", "1.0", "end")
-            else:
-                w.select_range(0, "end")
-                w.icursor("end")
-        else:
-            w.event_generate(action)
-        return "break"
-
-    def on_return(self, event):
-        if event.state & 0x1:  # Shift+Enter — новая строка
-            return None
-        self.start()
-        return "break"
-
-    def links_text(self):
-        return self.links.get("1.0", "end").strip()
-
-    def set_links(self, text):
-        self.links.delete("1.0", "end")
-        if text:
-            self.links.insert("1.0", text)
-
-    def paste(self):
+    # ---------- окно ----------
+    def push(self, kind, data=None):
+        w = self.window
+        if not w:
+            return
         try:
-            clip = self.root.clipboard_get().strip()
-        except tk.TclError:
-            return
-        cur = self.links_text()
-        self.set_links(f"{cur}\n{clip}" if cur else clip)
-        self.links.see("end")
+            w.run_js(f"window.onPy && window.onPy({json.dumps([kind, data], ensure_ascii=False)})")
+        except Exception:  # noqa: BLE001 — окно закрывается
+            pass
 
-    def choose_folder(self):
-        path = filedialog.askdirectory(initialdir=self.folder.get())
-        if path:
-            self.folder.set(path)
-            self.remember()
-            self.render_volumes()
+    def toast(self, text, kind="info"):
+        self.push("toast", {"text": text, "kind": kind})
 
-    def open_folder(self):
-        folder = self.folder.get()
-        if self.folder_problem(folder):
-            messagebox.showwarning(APP_NAME, self.folder_problem(folder))
-            return
-        os.makedirs(folder, exist_ok=True)
-        subprocess.run(["open", folder])
+    def state(self):
+        mode = self.settings["mode"]
+        folder = self.opt("folder")
+        with self.lock:
+            waiting = len(self.pending)
+        return {
+            "version": APP_VERSION, "ytdlp": yt_dlp.version.__version__,
+            "mode": mode, "qualities": MODES[mode]["qualities"], "quality": self.opt("quality"),
+            "folder": folder, "folderShort": self.short_path(folder),
+            "folderProblem": self.folder_problem(folder),
+            "split": self.opt("split"), "loud": self.opt("loud"), "clean": self.opt("clean"),
+            "playlist": self.opt("playlist"), "theme": self.settings.get("theme", "light"),
+            "volumes": [{"name": n, "path": p, "free": f, "freeText": engine.fmt_size(f),
+                         "total": self.disk_total(p), "here": self.is_on(folder, p)}
+                        for n, p, f in self.volumes],
+            "running": self.queue_running, "task": self.task, "waiting": waiting,
+            "items": self.items[-30:], "current": self.current,
+            "appUpdate": self.app_update, "historyCount": len(self.history),
+            "leftovers": None,  # остатки теперь убираются сами (auto_clean)
+        }
+
+    @staticmethod
+    def short_path(p):
+        home = os.path.expanduser("~")
+        if p.startswith("/Volumes/"):
+            return p[len("/Volumes/"):]
+        return "~" + p[len(home):] if p.startswith(home) else p
+
+    @staticmethod
+    def disk_total(path):
+        try:
+            return shutil_disk(path).total
+        except OSError:
+            return 0
+
+    @staticmethod
+    def is_on(folder, vol):
+        folder = os.path.normpath(folder)
+        return folder == vol or folder.startswith(vol + os.sep)
 
     @staticmethod
     def folder_problem(folder):
-        """Папка на отключённых наушниках/флешке?"""
         parts = os.path.normpath(folder).split(os.sep)
-        if len(parts) >= 3 and parts[1] == "Volumes":
-            vol = os.sep.join(parts[:3])
-            if not os.path.ismount(vol):
-                return (f"Диск «{parts[2]}» не подключён. Подключи наушники/флешку "
-                        "или выбери другую папку.")
+        if len(parts) >= 3 and parts[1] == "Volumes" and not os.path.ismount(os.sep.join(parts[:3])):
+            return f"«{parts[2]}» не подключены — подключи их или выбери другую папку"
         return None
 
-    def write_log(self, text):
-        self.log.configure(state="normal")
-        self.log.insert("end", text + "\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
+    def leftovers_info(self, folder):
+        found = engine.scan_leftovers(folder) if not self.queue_running else []
+        if not found:
+            return None
+        return {"count": len(found), "size": engine.fmt_size(sum(s for _, s in found))}
 
-    def refresh_buttons(self):
-        task = self.task is not None
-        self.go_btn.configure(state="disabled" if task else "normal")
-        self.go_btn.configure(text="＋  В очередь" if self.queue_running else "⬇  Скачать")
-        self.upd_btn.configure(state="disabled" if (task or self.queue_running) else "normal")
-        self.app_upd_btn.configure(state="disabled" if (task or self.queue_running) else "normal")
-        self.stop_btn.configure(state="normal" if (self.queue_running or task) else "disabled")
+    # ---------- очередь ----------
+    def submit(self, text, cut_from="", cut_to="", to_downloads=False):
+        text = (text or "").strip()
+        if not text:
+            return {"error": "Вставь ссылку на видео или напиши название песни"}
+        urls = engine.find_urls(text)
+        if not urls:
+            return {"search": text}
+        return self.add(urls, [], cut_from, cut_to, to_downloads)
+
+    def add(self, urls, labels=None, cut_from="", cut_to="", to_downloads=False):
+        if self.task:
+            return {"error": "Подожди — идёт обновление"}
+        try:
+            a, b = engine.parse_time(cut_from), engine.parse_time(cut_to)
+        except ValueError as e:
+            return {"error": f"Не понимаю время «{e}». Пиши так: 1:30 или 1:02:03"}
+        if a is not None and b is not None and b <= a:
+            return {"error": "Конец отрезка должен быть позже начала"}
+        folder = os.path.expanduser("~/Downloads") if to_downloads else self.opt("folder")
+        if engine.volume_missing(folder):
+            return {"ask": "nofolder", "device": os.path.basename(engine.volume_of(folder))}
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as e:
+            return {"error": f"Не могу создать папку: {e}"}
+        if self.cancel.is_set() and self.queue_running:
+            return {"error": "Секунду — останавливаю предыдущие загрузки"}
+        mode = self.settings["mode"]
+        labels = list(labels or [])
+        jobs = []
+        for i, url in enumerate(urls):
+            job = engine.Job(url=url, mode=mode, quality=self.opt("quality"), folder=folder,  # noqa: E501
+                             playlist=self.opt("playlist"), split=self.opt("split"), loud=self.opt("loud"),
+                             clean=self.opt("clean"), cut_start=a or None, cut_end=b,
+                             label=labels[i] if i < len(labels) else "")
+            job.id = self.next_id
+            self.next_id += 1
+            self.items.append({"id": job.id, "label": job.label or url, "status": "waiting", "note": "",
+                               "mode": mode})
+            jobs.append(job)
+        with self.lock:
+            self.pending.extend(jobs)
+            start = not self.queue_running
+            self.queue_running = True
+        if start:
+            self.cancel.clear()
+            self.batch = {"saved": [], "existing": 0, "failed": 0}
+            self.set_current(0, "Открываю ссылку…", busy=True)
+            threading.Thread(target=self.run_queue, daemon=True).start()
+        self.push("state", self.state())
+        return {"ok": True, "added": len(jobs)}
+
+    def run_queue(self):
+        while True:
+            with self.lock:
+                if self.cancel.is_set():
+                    for j in self.pending:
+                        self.item(j.id, status="cancelled", note="отменено")
+                    self.pending.clear()
+                if not self.pending:
+                    self.queue_running = False
+                    break
+                job = self.pending.popleft()
+            self.cur_job = job
+            self.cur_title = job.label or ""
+            self.item(job.id, status="active", note="")
+            self.set_current(0, "", busy=True, indeterminate=True, stage="dl", action="Открываю ссылку")
+            try:
+                code, saved, existing, rescued = self.engine.run(job)
+            except Exception as e:  # noqa: BLE001
+                job.last_error = engine.explain_error(str(e))
+                code, saved, existing, rescued = 1, [], [], []
+            self.stop_ticker()
+            self.job_done(job, code, saved, existing, rescued)
+        self.finish()
+
+    def item(self, job_id, **kw):
+        for it in self.items:
+            if it["id"] == job_id:
+                it.update(kw)
+                self.push("item", it)
+                return
+
+    def job_done(self, job, code, saved, existing, rescued=()):
+        b = self.batch
+        if rescued:
+            for r in rescued:
+                r["job"] = job
+            self.rescued += rescued
+            self.item(job.id, status="paused", label=rescued[0]["title"] or job.label,
+                      note=f"«{rescued[0]['device']}» отключены — файл скачан и ждёт, куда сохранить")
+            self.ask_rescue()
+            if not saved:
+                return
+        b["saved"] += saved
+        b["existing"] += len(existing)
+        if saved:
+            names = [os.path.basename(p) for p, _, _ in saved]
+            label = saved[0][1] or names[0]
+            note = "сохранено" if len(names) == 1 else f"сохранено файлов: {len(names)}"
+            if os.path.isdir(saved[0][0]):
+                n = len([f for f in os.listdir(saved[0][0]) if f.endswith(".mp3")])
+                note = f"разделено на {n} треков"
+            if not saved[0][0].startswith(job.folder):
+                note += " · в «Загрузки» (на наушниках не хватило места)"
+            self.item(job.id, status="done", label=label, note=note, path=saved[0][0])
+            self.add_history(job, saved)
+        elif code == -1:
+            self.item(job.id, status="cancelled", note="отменено")
+        elif existing:
+            self.item(job.id, status="exists", note="уже есть в папке — не скачивал",
+                      label=os.path.basename(existing[0]), path=existing[0])
+        else:
+            b["failed"] += 1
+            note = getattr(job, "last_error", "") or "Не получилось скачать. Попробуйте ещё раз."
+            b["last_error"] = note
+            self.item(job.id, status="error", note=note)
+
+    def finish(self):
+        b = self.batch or {"saved": [], "existing": 0, "failed": 0}
+        n, e, failed = len(b["saved"]), b["existing"], b["failed"]
+        cancelled = self.cancel.is_set()
+        self.cancel.clear()
+        if cancelled:
+            text = f"Отменено. Успело сохраниться: {n}" if n else "Отменено"
+        elif n:
+            path = b["saved"][0][0]
+            where = self.short_path(os.path.dirname(path))
+            name = os.path.splitext(os.path.basename(path))[0]
+            text = (f"«{name}» — сохранено в «{where}»" if n == 1
+                    else f"Сохранено файлов: {n} — в «{where}»")
+            if e:
+                text += f" · уже были: {e}"
+            if failed:
+                text += f" · не получилось: {failed}"
+        elif e:
+            text = "Это уже есть в папке — заново не скачивал"
+        elif self.rescued:
+            text = "Наушники отключились — скачанное ждёт, куда его сохранить"
+        else:
+            text = b.get("last_error") or "Не получилось скачать. Попробуйте ещё раз."
+        self.current = {"pct": 100 if n or e else 0, "text": text, "busy": False, "indeterminate": False,
+                        "done": True, "ok": bool(n or e) and not cancelled}
+        self.push("state", self.state())
+        if not cancelled:
+            if n:
+                first = os.path.basename(b["saved"][0][0])
+                msg = f"Сохранено: {first}" if n == 1 else f"Сохранено файлов: {n}"
+            elif self.rescued:
+                msg = "Наушники отключились — выберите, куда сохранить"
+            else:
+                msg = "Уже было в папке" if e else "Не получилось скачать"
+            engine.notify(APP_NAME, msg)
+        self.auto_clean()
+
+    def auto_clean(self, folder=None):
+        """Сама убирает в Корзину остатки прерванных загрузок (картинки, .webm, .part) —
+        только те, рядом с которыми уже лежит готовая песня/видео с тем же именем."""
+        if self.queue_running:
+            return
+        folder = folder or self.opt("folder")
+        try:
+            found = engine.scan_leftovers(folder)
+            n = engine.move_to_trash([p for p, _ in found]) if found else 0
+        except Exception:  # noqa: BLE001
+            return
+        if n:
+            self.toast(f"Убрала лишние файлы от прерванных загрузок: {n} (в Корзину)", "ok")
+
+    def stop(self):
+        if self.queue_running or self.task:
+            self.cancel.set()
+            self.set_current(self.current.get("pct", 0), "Останавливаю…", busy=True)
+
+    def clear_finished(self):
+        self.items = [i for i in self.items if i["status"] in ("waiting", "active")]
+        self.push("state", self.state())
+
+    # ---------- события движка ----------
+    def on_engine(self, kind, data):
+        if kind == "progress":
+            self.stop_ticker()
+            pct, action, detail, stage, title = data
+            if title:
+                self.cur_title = title
+            self.set_current(pct, detail, busy=True, throttle=True, stage=stage, action=action)
+        elif kind == "pp_start":
+            self.start_ticker(*data)
+        elif kind == "pp_end":
+            self.stop_ticker()
+        elif kind == "log":
+            self.log(data)
+        elif kind == "error":
+            job = getattr(self, "cur_job", None)
+            if job:
+                job.last_error = data
+            self.push("log", "✗ " + data)
+
+    def log(self, text):
+        job = getattr(self, "cur_job", None)
+        if text.startswith("✗") and job:
+            msg = text.lstrip("✗ ").strip()
+            job.last_error = (msg[:140] + "…") if len(msg) > 140 else msg
+        self.push("log", text)
+
+    def set_current(self, pct, text, busy=True, indeterminate=False, throttle=False, stage=None, action=None):
+        now = time.monotonic()
+        if throttle and now - self.last_push < 0.12 and pct < 100:
+            return
+        self.last_push = now
         with self.lock:
             waiting = len(self.pending)
-        self.queue_lbl.configure(text=f"в очереди ещё: {waiting}" if waiting else "")
+        done = sum(1 for i in self.items if i["status"] not in ("waiting", "active"))
+        total = done + waiting + (1 if self.queue_running else 0)
+        job = getattr(self, "cur_job", None) if self.queue_running else None
+        self.current = {"pct": round(pct, 1), "text": text, "busy": busy, "indeterminate": indeterminate,
+                        "index": done + 1, "total": total, "stage": stage, "action": action,
+                        "title": getattr(self, "cur_title", "") if job else "",
+                        "mode": job.mode if job else None}
+        self.push("current", self.current)
 
-    # ---------- наушники / флешки ----------
+    def start_ticker(self, msg, watch, expected):
+        self.ticker_gen += 1
+        gen = self.ticker_gen
+        t0 = time.monotonic()
+
+        def run():
+            while self.ticker_gen == gen and not self.cancel.is_set():
+                elapsed = time.monotonic() - t0
+                if watch and expected:
+                    try:
+                        size = os.path.getsize(watch)
+                    except OSError:
+                        size = 0
+                    pct = min(99.0, size / expected * 100)
+                    left = ""
+                    if size > 0 and elapsed > 2:
+                        left = f"Осталось примерно {engine.fmt_time(elapsed * (expected - size) / size)}"
+                    self.set_current(pct, left, stage="conv", action=msg)
+                else:
+                    self.set_current(0, f"Идёт {engine.fmt_time(elapsed)}", indeterminate=True,
+                                     stage="conv", action=msg)
+                time.sleep(0.5)
+        threading.Thread(target=run, daemon=True).start()
+
+    def stop_ticker(self):
+        self.ticker_gen += 1
+
+    # ---------- наушники отключили во время записи ----------
+    def ask_rescue(self):
+        if not self.rescued:
+            return
+        device = self.rescued[0]["device"]
+        titles = [r["title"] for r in self.rescued]
+        self.push("rescue", {"device": device, "count": len(titles), "titles": titles[:5],
+                             "waiting": self.rescue_wait})
+
+    def rescue(self, choice):
+        """choice: downloads — сохранить в «Загрузки»; wait — дождаться наушников; discard — выбросить."""
+        if choice == "wait":
+            self.rescue_wait = True
+            self.toast(f"Хорошо. Подключите «{self.rescued[0]['device']}» — сохраню туда сама", "ok")
+            self.try_rescue_to_device()
+            return
+        items, self.rescued, self.rescue_wait = self.rescued, [], False
+        if choice == "discard":
+            for r in items:
+                import shutil
+                shutil.rmtree(r["box"], ignore_errors=True)
+                self.item(r["job"].id, status="cancelled", note="не сохранено")
+            self.push("state", self.state())
+            return
+        self._deliver_rescued(items, os.path.expanduser("~/Downloads"))
+
+    def try_rescue_to_device(self):
+        if not (self.rescue_wait and self.rescued):
+            return
+        folder = self.rescued[0]["job"].folder
+        if engine.volume_missing(folder):
+            return
+        items, self.rescued, self.rescue_wait = self.rescued, [], False
+        threading.Thread(target=self._deliver_rescued, args=(items, folder), daemon=True).start()
+
+    def _deliver_rescued(self, items, folder):
+        where = self.short_path(folder)
+        ok = 0
+        for r in items:
+            try:
+                final = self.engine.deliver_rescued(r, folder)
+            except Exception as e:  # noqa: BLE001
+                self.item(r["job"].id, status="error", note=f"Не получилось сохранить в «{where}»: {e}")
+                continue
+            if final:
+                ok += 1
+                self.item(r["job"].id, status="done", note=f"сохранено в «{where}»", path=final)
+                self.add_history(r["job"], [(final, r["title"], r["url"])])
+        self.current = {"pct": 100, "text": f"Сохранено в «{where}»: {ok}", "busy": False,
+                        "indeterminate": False, "done": True, "ok": ok > 0}
+        self.toast(f"Сохранено в «{where}»: {ok}", "ok")
+        self.push("state", self.state())
+
+    # ---------- наушники ----------
     def watch_volumes(self):
         last = None
         while True:
@@ -410,213 +592,19 @@ class App:
                 vols = engine.external_volumes()
             except Exception:  # noqa: BLE001
                 vols = []
-            key = [(n, p, round(f / 1e8)) for n, p, f in vols]
+            key = [(n, p, round(f / 1e8)) for n, p, f in vols] + [self.opt("folder")]
             if key != last:
+                if last is None or [k[:2] for k in key[:-1]] != [k[:2] for k in last[:-1]] or key[-1] != last[-1]:
+                    self.auto_clean()
                 last = key
-                self.emit("volumes", vols)
+                self.volumes = vols
+                self.push("state", self.state())
+                self.try_rescue_to_device()
             time.sleep(3)
 
-    def render_volumes(self):
-        for w in self.vol_frame.winfo_children():
-            w.destroy()
-        folder = os.path.normpath(self.folder.get())
-        for name, path, free in self.volumes[:3]:
-            row = ttk.Frame(self.vol_frame)
-            row.pack(fill="x", pady=1)
-            ttk.Label(row, text=f"🎧  {name}  ·  свободно {engine.fmt_size(free)}").pack(side="left")
-            here = folder == path or folder.startswith(path + os.sep)
-            if here:
-                ttk.Label(row, text="✓ сохраняю сюда", foreground="#2a7d2a").pack(side="left", padx=10)
-            else:
-                ttk.Button(row, text="Сохранять сюда",
-                           command=lambda p=path: self.use_volume(p)).pack(side="left", padx=10)
-
     def use_volume(self, path):
-        self.folder.set(path)
-        self.remember()
-        self.render_volumes()
-        self.status.set(f"Файлы будут сохраняться на «{os.path.basename(path)}».")
-
-    # ---------- очередь ----------
-    def make_job(self, url):
-        m = self.mode.get()
-        return engine.Job(url=url, mode=MODES[m]["ext"], quality=self.quality.get(), folder=self.folder.get(),
-                          playlist=self.playlist.get(), split=self.split.get(), loud=self.loud.get(),
-                          clean=self.clean.get(), cut_start=self.cut_values[0], cut_end=self.cut_values[1])
-
-    def read_cut(self):
-        try:
-            a, b = engine.parse_time(self.cut_from.get()), engine.parse_time(self.cut_to.get())
-        except ValueError as e:
-            messagebox.showwarning(APP_NAME, f"Не понимаю время «{e}». Пиши так: 1:30 или 1:02:03.")
-            return None
-        if a is not None and b is not None and b <= a:
-            messagebox.showwarning(APP_NAME, "Конец отрезка должен быть позже начала.")
-            return None
-        return (a if a else None, b)
-
-    def start(self):
-        if self.task:
-            return
-        text = self.links_text()
-        if not text:
-            messagebox.showwarning(APP_NAME, "Вставь ссылку на видео или напиши название песни.")
-            return
-        urls = engine.find_urls(text)
-        if not urls:
-            self.open_search(text)
-            return
-        self.add_urls(urls)
-        self.set_links("")
-
-    def add_urls(self, urls):
-        cut = self.read_cut()
-        if cut is None:
-            return False
-        folder = self.folder.get()
-        problem = self.folder_problem(folder)
-        if problem:
-            messagebox.showwarning(APP_NAME, problem)
-            return False
-        try:
-            os.makedirs(folder, exist_ok=True)
-        except OSError as e:
-            messagebox.showerror(APP_NAME, f"Не могу создать папку:\n{e}")
-            return False
-        if self.cancel.is_set() and self.queue_running:
-            messagebox.showinfo(APP_NAME, "Подожди секунду — останавливаю предыдущие загрузки.")
-            return False
-        self.remember()
-        self.cut_values = cut
-        jobs = [self.make_job(u) for u in urls]
-        with self.lock:
-            self.pending.extend(jobs)
-            start_worker = not self.queue_running
-            self.queue_running = True
-        if start_worker:
-            self.cancel.clear()
-            self.batch_total, self.batch_done = 0, 0
-            self.batch_saved, self.batch_existing, self.batch_failed = [], [], 0
-            self.log.configure(state="normal")
-            self.log.delete("1.0", "end")
-            self.log.configure(state="disabled")
-            self.bar["value"] = 0
-            self.status.set("Получаю информацию о видео…")
-            threading.Thread(target=self.run_queue, daemon=True).start()
-        else:
-            self.write_log(f"＋ добавлено в очередь: {len(jobs)}")
-        self.batch_total += len(jobs)
-        self.refresh_buttons()
-        return True
-
-    def run_queue(self):
-        while True:
-            with self.lock:
-                if self.cancel.is_set():
-                    self.pending.clear()
-                if not self.pending:
-                    self.queue_running = False
-                    break
-                job = self.pending.popleft()
-            self.emit("job_start", job)
-            try:
-                code, saved, existing = self.engine.run(job)
-            except Exception as e:  # noqa: BLE001
-                self.emit("log", f"✗ {e}")
-                code, saved, existing = 1, [], []
-            self.emit("job_done", (job, code, saved, existing))
-        self.emit("all_done", None)
-
-    def stop(self):
-        if self.queue_running or self.task:
-            self.cancel.set()
-            self.status.set("Останавливаю…")
-
-    # ---------- поиск ----------
-    def search_from_box(self):
-        text = self.links_text()
-        if engine.find_urls(text):
-            messagebox.showinfo(APP_NAME, "Это ссылка — просто нажми «Скачать». "
-                                "Для поиска напиши название песни или исполнителя.")
-            return
-        self.open_search(text)
-
-    def open_search(self, query):
-        win = tk.Toplevel(self.root)
-        win.title("Поиск на YouTube")
-        win.geometry("820x480")
-        win.transient(self.root)
-        f = ttk.Frame(win, padding=12)
-        f.pack(fill="both", expand=True)
-        f.columnconfigure(0, weight=1)
-        f.rowconfigure(1, weight=1)
-        qv = tk.StringVar(value=query)
-        top = ttk.Frame(f)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        top.columnconfigure(0, weight=1)
-        qe = ttk.Entry(top, textvariable=qv)
-        qe.grid(row=0, column=0, sticky="ew")
-        lb = tk.Listbox(f, selectmode="extended", font=("Helvetica", 13), activestyle="none")
-        lb.grid(row=1, column=0, sticky="nsew")
-        sb = ttk.Scrollbar(f, orient="vertical", command=lb.yview)
-        sb.grid(row=1, column=1, sticky="ns")
-        lb.configure(yscrollcommand=sb.set)
-        info = tk.StringVar(value="")
-        ttk.Label(f, textvariable=info, foreground="#666", wraplength=760).grid(row=2, column=0, sticky="w",
-                                                                               pady=(6, 0))
-        results = []
-
-        def fill(items, err=None):
-            if not win.winfo_exists():
-                return
-            results[:] = items
-            lb.delete(0, "end")
-            for it in items:
-                dur = f"  ({engine.fmt_time(it['duration'])})" if it.get("duration") else ""
-                ch = f" — {it['channel']}" if it.get("channel") else ""
-                lb.insert("end", f"{it['title']}{ch}{dur}")
-            if err:
-                info.set(f"Не получилось найти: {err}")
-            elif items:
-                info.set("Выбери одно или несколько (⌘-клик) и нажми «Скачать выбранные». "
-                         "Двойной клик — скачать сразу.")
-                lb.selection_set(0)
-            else:
-                info.set("Ничего не нашлось.")
-
-        def run_search(*_):
-            q = qv.get().strip()
-            if not q:
-                return
-            info.set("Ищу…")
-            lb.delete(0, "end")
-
-            def work():
-                try:
-                    items = self.engine.search(q)
-                    self.root.after(0, fill, items)
-                except Exception as e:  # noqa: BLE001
-                    self.root.after(0, fill, [], str(e))
-            threading.Thread(target=work, daemon=True).start()
-
-        def take(*_):
-            sel = [results[i]["url"] for i in lb.curselection() if i < len(results)]
-            if not sel:
-                return
-            if self.add_urls(sel):
-                win.destroy()
-                self.set_links("")
-
-        ttk.Button(top, text="Найти", command=run_search).grid(row=0, column=1, padx=(8, 0))
-        qe.bind("<Return>", run_search)
-        lb.bind("<Double-Button-1>", take)
-        lb.bind("<Return>", take)
-        bt = ttk.Frame(f)
-        bt.grid(row=3, column=0, sticky="e", pady=(8, 0))
-        ttk.Button(bt, text="Закрыть", command=win.destroy).pack(side="right")
-        ttk.Button(bt, text="⬇  Скачать выбранные", command=take).pack(side="right", padx=8)
-        qe.focus_set()
-        run_search()
+        self.set_opt("folder", path)
+        self.toast(f"Сохраняю на «{os.path.basename(path)}»", "ok")
 
     # ---------- история ----------
     def add_history(self, job, saved):
@@ -627,280 +615,236 @@ class App:
         del self.history[HISTORY_MAX:]
         save_history(self.history)
 
-    def show_history(self):
-        win = tk.Toplevel(self.root)
-        win.title("История загрузок")
-        win.geometry("860x480")
-        win.transient(self.root)
-        f = ttk.Frame(win, padding=12)
-        f.pack(fill="both", expand=True)
-        f.columnconfigure(0, weight=1)
-        f.rowconfigure(0, weight=1)
-        cols = ("time", "title", "where")
-        tv = ttk.Treeview(f, columns=cols, show="headings", selectmode="extended")
-        for c, text, w in (("time", "Когда", 120), ("title", "Название", 400), ("where", "Где лежит", 200)):
-            tv.heading(c, text=text)
-            tv.column(c, width=w, anchor="w", stretch=(c == "title"))
-        tv.grid(row=0, column=0, sticky="nsew")
-        sb = ttk.Scrollbar(f, orient="vertical", command=tv.yview)
-        sb.grid(row=0, column=1, sticky="ns")
-        tv.configure(yscrollcommand=sb.set)
-        note = tk.StringVar()
-        ttk.Label(f, textvariable=note, foreground="#666").grid(row=1, column=0, sticky="w", pady=(6, 0))
+    def history_view(self):
+        out = []
+        for i, h in enumerate(self.history):
+            path = h.get("path", "")
+            exists = os.path.exists(path)
+            where = self.short_path(os.path.dirname(path)) if path else ""
+            out.append({"i": i, "time": h.get("time", ""), "title": h.get("title", ""), "mode": h.get("mode"),
+                        "where": where, "exists": exists, "folder": os.path.isdir(path)})
+        return out
 
-        def fill():
-            tv.delete(*tv.get_children())
-            for i, h in enumerate(self.history):
-                path = h.get("path", "")
-                where = os.path.basename(os.path.dirname(path)) or path
-                if not os.path.exists(path):
-                    where = "файла уже нет"
-                kind = "🎵" if h.get("mode") == "mp3" else "🎬"
-                tv.insert("", "end", iid=str(i), values=(h.get("time", ""), f"{kind} {h.get('title', '')}", where))
-            note.set(f"Всего: {len(self.history)}" if self.history else "Пока ничего не скачано.")
-
-        def selected():
-            return [self.history[int(i)] for i in tv.selection() if int(i) < len(self.history)]
-
-        def reveal(*_):
-            items = selected()[:5]
-            missing = [h for h in items if not os.path.exists(h.get("path", ""))]
-            for h in items:
-                if h not in missing:
-                    subprocess.run(["open", "-R", h["path"]])
-            if missing:
-                messagebox.showinfo(APP_NAME, "Этого файла уже нет на месте (удалён, переименован "
-                                    "или наушники не подключены). Можно нажать «Скачать снова».", parent=win)
-
-        def again():
-            items = selected()
-            if not items:
-                return
-            urls = [h["url"] for h in items if h.get("url")]
-            if urls and self.add_urls(urls):
-                note.set(f"Добавлено в очередь: {len(urls)} (с текущими настройками окна).")
-
-        def clear():
-            if messagebox.askyesno(APP_NAME, "Очистить историю? Сами файлы останутся на месте.", parent=win):
-                self.history.clear()
-                save_history(self.history)
-                fill()
-
-        tv.bind("<Double-Button-1>", reveal)
-        bt = ttk.Frame(f)
-        bt.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(bt, text="Показать в Finder", command=reveal).pack(side="left")
-        ttk.Button(bt, text="Скачать снова", command=again).pack(side="left", padx=8)
-        ttk.Button(bt, text="Закрыть", command=win.destroy).pack(side="right")
-        ttk.Button(bt, text="Очистить историю", command=clear).pack(side="right", padx=8)
-        fill()
-
-    # ---------- проценты при конвертации ----------
-    def start_spinner(self, data):
-        self.pp_msg, self.pp_watch, self.pp_expected = data
-        self.pp_t0 = time.monotonic()
-        self.bar.stop()
-        if self.pp_watch:
-            self.bar.configure(mode="determinate")
-            self.bar["value"] = 0
-        else:
-            self.bar.configure(mode="indeterminate")
-            self.bar.start(12)
-        self.tick()
-
-    def stop_spinner(self):
-        self.pp_t0 = None
-        self.bar.stop()
-        self.bar.configure(mode="determinate")
-
-    def tick(self):
-        if not getattr(self, "pp_t0", None):
+    # ---------- обновления ----------
+    def check_app_update(self):
+        try:
+            info = selfupdate.check(APP_VERSION, ssl_context())
+        except Exception:  # noqa: BLE001
             return
-        elapsed = time.monotonic() - self.pp_t0
-        size = 0
-        if self.pp_watch:
-            try:
-                size = os.path.getsize(self.pp_watch)
-            except OSError:
-                pass
-        if self.pp_watch and self.pp_expected:
-            pct = min(99.0, size / self.pp_expected * 100)
-            self.bar["value"] = pct
-            left = ""
-            if size > 0 and elapsed > 2:
-                left = f" · осталось ~{engine.fmt_time(elapsed * (self.pp_expected - size) / size)}"
-            self.status.set(f"{self.cur_prefix}{self.pp_msg}… {pct:.0f}%{left}")
-        else:
-            self.status.set(f"{self.cur_prefix}{self.pp_msg}…  {engine.fmt_time(elapsed)}")
-        self.root.after(500, self.tick)
+        if info:
+            self.app_update = {"version": info["version"], "notes": info["notes"][:900],
+                               "size": f"{info['size'] // 1_000_000} МБ", "_info": info}
+            self.push("state", self.state())
 
-    # ---------- обновление yt-dlp ----------
-    def update(self):
+    def update_ytdlp(self):
         if self.task or self.queue_running:
             return
         self.task = "ytdlp"
-        self.refresh_buttons()
-        self.stop_btn.configure(state="disabled")
-        self.status.set("Скачиваю свежую версию загрузчика с GitHub…")
+        self.set_current(0, "Скачиваю свежую версию загрузчика с GitHub…", busy=True, indeterminate=True)
+        self.push("state", self.state())
 
         def job():
             try:
                 v = update_yt_dlp()
-                self.emit("updated", v)
+                self.toast(f"Загрузчик обновлён до {v}. Закрой и снова открой программу", "ok")
+                text = f"Загрузчик обновлён до {v} — перезапусти программу"
             except Exception as e:  # noqa: BLE001
-                self.emit("update_failed", str(e))
-            self.emit("idle", None)
-
+                self.toast(f"Не удалось обновить: {e}", "error")
+                text = "Не удалось обновить загрузчик"
+            self.task = None
+            self.current = {"pct": 0, "text": text, "busy": False, "indeterminate": False}
+            self.push("state", self.state())
         threading.Thread(target=job, daemon=True).start()
 
-    # ---------- обновление самой программы (GitHub) ----------
-    def check_app_update(self):
-        try:
-            info = selfupdate.check(APP_VERSION, ssl_context())
-        except Exception:  # noqa: BLE001 — нет сети или GitHub недоступен: молча пропускаем
-            return
-        if info:
-            self.emit("app_update", info)
-
     def update_app(self):
-        info = self.app_update
-        if not info or self.task or self.queue_running:
+        upd = self.app_update
+        if not upd or self.task or self.queue_running:
             return
-        notes = f"\n\nЧто нового:\n{info['notes'][:600]}" if info["notes"] else ""
-        if not messagebox.askyesno(APP_NAME, f"Обновить программу до версии {info['version']}?\n"
-                                   f"Размер: {info['size'] // 1_000_000} МБ. После обновления "
-                                   f"программа перезапустится.{notes}"):
-            return
+        info = upd["_info"]
         self.task = "app"
         self.cancel.clear()
-        self.refresh_buttons()
-        self.bar["value"] = 0
-        self.status.set("Скачиваю новую версию программы…")
+        self.push("state", self.state())
 
         def progress(done, total):
             pct = done / total * 100 if total else 0
-            self.emit("progress", (pct, f"Скачиваю версию {info['version']}… {pct:.0f}%"))
+            self.set_current(pct, f"Скачиваю версию {info['version']}…", throttle=True)
 
         def job():
             try:
                 work = os.path.join(SUPPORT_DIR, "update")
                 dmg = selfupdate.download(info, ssl_context(), work, progress, self.cancel.is_set)
-                self.emit("status", "Устанавливаю новую версию…")
+                self.set_current(100, "Устанавливаю новую версию…", indeterminate=True)
                 selfupdate.install(dmg, selfupdate.current_app_path(), os.getpid(),
                                    os.path.join(work, "update.log"))
-                self.emit("app_update_ready", info["version"])
+                self.set_current(100, f"Версия {info['version']} установлена. Перезапускаю…")
+                time.sleep(1)
+                self.window.destroy()
             except Exception as e:  # noqa: BLE001
-                self.emit("app_update_failed", str(e))
-                self.emit("idle", None)
-
+                self.task = None
+                self.current = {"pct": 0, "text": f"Не удалось обновить программу: {e}", "busy": False,
+                                "indeterminate": False}
+                self.toast(f"Не удалось обновить программу: {e}", "error")
+                self.push("state", self.state())
         threading.Thread(target=job, daemon=True).start()
 
-    # ---------- события из фоновых потоков ----------
-    def poll(self):
+
+def shutil_disk(path):
+    import shutil
+    return shutil.disk_usage(path)
+
+
+class Api:
+    """То, что может вызывать страница (window.pywebview.api.*)."""
+
+    def __init__(self, c):
+        self._c = c
+
+    def state(self):
+        s = self._c.state()
+        if s["appUpdate"]:
+            s["appUpdate"] = {k: v for k, v in s["appUpdate"].items() if not k.startswith("_")}
+        return s
+
+    def set_opt(self, key, value):
+        self._c.set_opt(key, value)
+
+    def submit(self, text, cut_from="", cut_to="", to_downloads=False):
+        return self._c.submit(text, cut_from, cut_to, bool(to_downloads))
+
+    def add(self, urls, labels, cut_from="", cut_to="", to_downloads=False):
+        return self._c.add(urls, labels, cut_from, cut_to, bool(to_downloads))
+
+    def search(self, query):
         try:
-            while True:
-                kind, data = self.events.get_nowait()
-                self.handle(kind, data)
-        except queue.Empty:
-            pass
-        self.root.after(100, self.poll)
+            return {"results": self._c.engine.search(query)}
+        except Exception as e:  # noqa: BLE001
+            return {"error": str(e)}
 
-    def handle(self, kind, data):
-        if kind == "progress":
-            self.stop_spinner()
-            self.bar["value"], text = data
-            self.status.set(self.cur_prefix + text)
-        elif kind == "status":
-            self.status.set(data)
-        elif kind == "log":
-            self.write_log(data)
-        elif kind == "pp_start":
-            self.start_spinner(data)
-        elif kind == "pp_end":
-            self.stop_spinner()
-            self.bar["value"] = 100
-        elif kind == "exists":
-            self.batch_existing.append(data)
-            self.write_log("• уже есть в папке, не скачивал: " + os.path.basename(data))
-        elif kind == "job_start":
-            n = self.batch_done + 1
-            self.cur_prefix = f"[{n}/{self.batch_total}] " if self.batch_total > 1 else ""
-            self.status.set(f"{self.cur_prefix}Получаю информацию о видео…")
-            self.bar["value"] = 0
-            self.refresh_buttons()
-        elif kind == "job_done":
-            job, code, saved, existing = data
-            self.batch_done += 1
-            self.stop_spinner()
-            for path, title, url in saved:
-                self.write_log("✓ " + os.path.basename(path)
-                               + (f"  →  {os.path.dirname(path)}" if not path.startswith(job.folder) else ""))
-            self.batch_saved += saved
-            if code not in (0, -1) and not saved:
-                self.batch_failed += 1
-            if saved:
-                self.add_history(job, saved)
-            self.refresh_buttons()
-        elif kind == "all_done":
-            if not self.queue_running:
-                self.finish()
-        elif kind == "volumes":
-            self.volumes = data
-            self.render_volumes()
-        elif kind == "updated":
-            self.status.set(f"Загрузчик обновлён до {data}. Перезапусти программу.")
-            messagebox.showinfo(APP_NAME, f"Готово: yt-dlp {data}.\nЗакрой и снова открой программу.")
-        elif kind == "update_failed":
-            self.status.set(f"Не удалось обновить: {data}")
-        elif kind == "app_update":
-            self.app_update = data
-            self.app_upd_btn.configure(text=f"⬆  Обновить программу до {data['version']}")
-            self.app_upd_btn.pack(side="left")
-        elif kind == "app_update_ready":
-            self.status.set(f"Версия {data} установлена. Перезапускаю…")
-            self.root.after(800, self.root.destroy)
-        elif kind == "app_update_failed":
-            self.bar["value"] = 0
-            self.status.set(f"Не удалось обновить программу: {data}")
-            messagebox.showerror(APP_NAME, f"Не удалось обновить программу:\n{data}")
-        elif kind == "idle":
-            self.task = None
-            self.refresh_buttons()
+    def stop(self):
+        self._c.stop()
 
-    def finish(self):
-        self.stop_spinner()
-        self.cur_prefix = ""
-        self.refresh_buttons()
-        n, e, failed = len(self.batch_saved), len(self.batch_existing), self.batch_failed
-        cancelled = self.cancel.is_set()
-        self.cancel.clear()
-        if cancelled:
-            self.status.set(f"Отменено. Успело сохраниться: {n}." if n else "Отменено.")
-            return
-        if n:
-            self.bar["value"] = 100
-            parts = [f"Готово! Сохранено: {n}."]
-            if e:
-                parts.append(f"Уже были в папке: {e}.")
-            if failed:
-                parts.append(f"Не получилось: {failed} (подробности ниже).")
-            self.status.set(" ".join(parts))
-        elif e:
-            self.bar["value"] = 100
-            self.status.set("Это уже есть в папке — заново не скачивал. "
-                            "Удали или переименуй старый файл, если нужен новый.")
-        else:
-            self.status.set("Не получилось скачать (подробности ниже). Если ошибка повторяется — "
-                            "нажми «Обновить загрузчик».")
-        # уведомление со звуком — можно заниматься своими делами, пока качается
-        if n:
-            first = os.path.basename(self.batch_saved[0][0])
-            text = f"Сохранено: {first}" if n == 1 else f"Сохранено файлов: {n}"
-        elif e:
-            text = "Уже было в папке — ничего нового"
-        else:
-            text = "Не получилось скачать"
-        engine.notify(APP_NAME, text)
+    def clear_finished(self):
+        self._c.clear_finished()
+
+    def paste(self):
+        if os.environ.get("YTZ_KEYLOG"):
+            print("paste called", flush=True)
+        return subprocess.run(["pbpaste"], capture_output=True, text=True).stdout.strip()
+
+    def copy(self, text):
+        subprocess.run(["pbcopy"], input=text or "", text=True)
+
+    def choose_folder(self):
+        c = self._c
+        res = c.window.create_file_dialog(webview.FileDialog.FOLDER, directory=c.opt("folder"))
+        if res:
+            c.set_opt("folder", res[0] if isinstance(res, (list, tuple)) else res)
+
+    def use_volume(self, path):
+        self._c.use_volume(path)
+
+    def open_folder(self):
+        folder = self._c.opt("folder")
+        problem = self._c.folder_problem(folder)
+        if problem:
+            return {"error": problem}
+        os.makedirs(folder, exist_ok=True)
+        subprocess.run(["open", folder])
+        return {"ok": True}
+
+    def history(self):
+        return self._c.history_view()
+
+    def reveal(self, i):
+        h = self._c.history[i] if 0 <= i < len(self._c.history) else None
+        if not h or not os.path.exists(h.get("path", "")):
+            return {"error": "Файла уже нет на месте (удалён, переименован или наушники не подключены). "
+                             "Можно нажать «Скачать снова»"}
+        subprocess.run(["open", "-R", h["path"]])
+        return {"ok": True}
+
+    def reveal_path(self, path):
+        if path and os.path.exists(path):
+            subprocess.run(["open", "-R", path])
+
+    def again(self, indexes, to_downloads=False):
+        hs = [self._c.history[i] for i in indexes if 0 <= i < len(self._c.history)]
+        urls = [h["url"] for h in hs if h.get("url")]
+        if not urls:
+            return {"error": "Нет ссылки для повторной загрузки"}
+        return self._c.add(urls, [h.get("title", "") for h in hs if h.get("url")], "", "", bool(to_downloads))
+
+    def clear_history(self):
+        self._c.history.clear()
+        save_history(self._c.history)
+        self._c.push("state", self._c.state())
+
+    def trash_leftovers(self):
+        c = self._c
+        found = engine.scan_leftovers(c.opt("folder"))
+        n = engine.move_to_trash([p for p, _ in found]) if found else 0
+        c.push("state", c.state())
+        return {"moved": n}
+
+    def update_ytdlp(self):
+        self._c.update_ytdlp()
+
+    def update_app(self):
+        self._c.update_app()
+
+
+RU_MENU = {
+    "global.quitConfirmation": "Закрыть программу?", "global.ok": "OK", "global.quit": "Выйти",
+    "global.cancel": "Отмена", "global.saveFile": "Сохранить файл",
+    "cocoa.menu.about": "О программе", "cocoa.menu.services": "Службы", "cocoa.menu.view": "Вид",
+    "cocoa.menu.edit": "Правка", "cocoa.menu.hide": "Скрыть", "cocoa.menu.hideOthers": "Скрыть остальные",
+    "cocoa.menu.showAll": "Показать все", "cocoa.menu.quit": "Завершить", "cocoa.menu.fullscreen": "Во весь экран",
+    "cocoa.menu.cut": "Вырезать", "cocoa.menu.copy": "Скопировать", "cocoa.menu.paste": "Вставить",
+    "cocoa.menu.selectAll": "Выбрать все",
+}
+
+
+def install_cmd_keys(c):
+    """⌘V/⌘C/⌘X/⌘A ловим по коду клавиши, а не по букве — поэтому они работают и на русской раскладке.
+    Вставку делает сама страница (window.cmdKey)."""
+    import AppKit
+    from PyObjCTools import AppHelper
+    keys = {9: "v", 8: "c", 7: "x", 0: "a"}
+    cmd = AppKit.NSEventModifierFlagCommand
+    other = AppKit.NSEventModifierFlagControl | AppKit.NSEventModifierFlagOption | AppKit.NSEventModifierFlagShift
+
+    def handler(event):
+        flags = event.modifierFlags()
+        if os.environ.get("YTZ_KEYLOG"):
+            print("key", event.keyCode(), hex(flags), flush=True)
+        k = keys.get(event.keyCode())
+        if k and flags & cmd and not flags & other:
+            threading.Thread(target=lambda: c.window.run_js(f"window.cmdKey && window.cmdKey('{k}')"),
+                             daemon=True).start()
+            return None
+        return event
+
+    def install():
+        c._key_monitor = AppKit.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
+            AppKit.NSEventMaskKeyDown, handler)
+    AppHelper.callAfter(install)
+
+
+def run_window():
+    c = Controller()
+    with open(os.path.join(ui_dir(), "index.html"), encoding="utf-8") as f:
+        html = f.read()
+    c.window = webview.create_window(APP_NAME, html=html, js_api=Api(c), width=1240, height=860,
+                                     min_size=(1080, 720), background_color="#EEF0F4")
+
+    def on_start():
+        install_cmd_keys(c)
+        engine.cleanup_work(WORK_DIR)
+        threading.Thread(target=c.watch_volumes, daemon=True).start()
+        if selfupdate.current_app_path():
+            threading.Thread(target=c.check_app_update, daemon=True).start()
+
+    webview.start(on_start, localization=RU_MENU, debug=os.environ.get("YTZ_DEBUG") == "1")
 
 
 # ---------------------------------------------------------------- проверки без окна
@@ -912,12 +856,12 @@ def selftest(url, out, quality_video="720p"):
     ok = True
     for mode, q, loud in (("mp3", engine.QUALITIES_MP3[0], True), ("mp4", quality_video, False)):
         job = engine.Job(url=url, mode=mode, quality=q, folder=out, loud=loud)
-        rc, saved, existing = eng.run(job)
+        rc, saved, existing, _ = eng.run(job)
         print(f"{mode}: rc={rc} files={[os.path.basename(s[0]) for s in saved]} existing={len(existing)}")
         ok = ok and rc == 0 and bool(saved or existing)
     while not ev.empty():
         k, d = ev.get()
-        if k == "log":
+        if k in ("log", "error"):
             print(d)
     print("SELFTEST", "OK" if ok else "FAIL", "yt-dlp", yt_dlp.version.__version__, "from", yt_dlp.__file__)
     return 0 if ok else 1
@@ -943,9 +887,7 @@ def main():
         sys.exit(selftest(*sys.argv[2:5]))
     if len(sys.argv) >= 2 and sys.argv[1] in ("--check-update", "--self-update"):
         sys.exit(cli_update(sys.argv[1] == "--self-update"))
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    run_window()
 
 
 if __name__ == "__main__":
