@@ -139,6 +139,8 @@ def build_args(job, ffmpeg_dir, deno, workdir):
         "--embed-metadata", "--embed-thumbnail", "--convert-thumbnails", "jpg",
         "--yes-playlist" if job.playlist else "--no-playlist",
         "--ignore-errors", "--windows-filenames",
+        # если сервер YouTube молчит — 15 с на попытку и 5 попыток (≈1,5 мин), а не 10×20 с (≈5 мин)
+        "--socket-timeout", "15", "--retries", "5", "--fragment-retries", "5",
         "-P", workdir, "-o", out,
     ]
     if job.mode == "mp3":
@@ -185,9 +187,12 @@ ERRORS_RU = [
      "YouTube не отдал файл (ошибка 403). Нажмите «Обновить» внизу слева и попробуйте ещё раз."),
     (r"Unsupported URL|is not a valid URL|no suitable extractor",
      "Это не похоже на ссылку на видео. Скопируйте ссылку из адресной строки браузера или кнопкой «Поделиться» на YouTube."),
+    (r"googlevideo\.com.*(Read timed out|timed out)|Read timed out.*Giving up",
+     "Сервер YouTube, где лежит это видео, не отвечает через ваше подключение. Другие видео при этом "
+     "могут качаться нормально. Обычно помогает VPN или прокси: включите его и попробуйте снова."),
     (r"Unable to download webpage|urlopen error|Temporary failure in name resolution|Name or service not known|"
      r"timed out|Connection reset|Network is unreachable|nodename nor servname|Failed to resolve|"
-     r"Connection refused|RemoteDisconnected|IncompleteRead|ssl",
+     r"Connection refused|RemoteDisconnected|IncompleteRead|\bSSL\b|SSLError|CERTIFICATE_VERIFY",
      "Нет связи с YouTube. Проверьте, работает ли интернет (откройте любой сайт), и попробуйте снова."),
     (r"No space left on device|Errno 28", "На диске Mac закончилось место — удалите ненужные файлы и попробуйте снова."),
     (r"Signature extraction failed|nsig|Unable to extract|player response|Some formats may be missing",
@@ -207,12 +212,18 @@ def explain_error(msg):
     return f"Не получилось скачать. Подробности: {short}"
 
 
+_RETRY_RE = re.compile(r"Got error:.*Retrying(?: fragment \d+)? \((\d+)/(\d+)\)")
+
+
 class Logger:
     def __init__(self, emit):
         self.emit = emit
 
     def debug(self, msg):
-        pass
+        # «[download] Got error: … Retrying (2/5)…» — сервер не отвечает, yt-dlp пробует снова
+        m = _RETRY_RE.search(msg or "")
+        if m:
+            self.emit("retry", (int(m.group(1)), int(m.group(2))))
 
     def info(self, msg):
         pass
@@ -221,7 +232,8 @@ class Logger:
         pass  # предупреждения yt-dlp пользователю не нужны
 
     def error(self, msg):
-        self.emit("error", explain_error(msg))
+        raw = re.sub(r"\s+", " ", re.sub(r"\x1b\[[0-9;]*m", "", msg or "")).strip()
+        self.emit("error", (explain_error(msg), raw))
 
 
 class _Capture(PostProcessor):

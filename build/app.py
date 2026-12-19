@@ -18,7 +18,7 @@ from datetime import datetime
 import urllib.request
 
 APP_NAME = "YouTube Загрузчик"
-APP_VERSION = "1.3.2"
+APP_VERSION = "1.3.3"
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YouTube Downloader")
 SETTINGS_PATH = os.path.join(SUPPORT_DIR, "settings.json")
 WORK_DIR = os.path.expanduser("~/Library/Caches/YouTube Downloader/work")
@@ -154,6 +154,22 @@ def save_history(items):
 
 
 # ---------------------------------------------------------------- связь окна и движка
+
+ERROR_LOG = os.path.join(SUPPORT_DIR, "errors.log")
+
+
+def write_error_log(job, raw):
+    """Ошибки — в файл (~/Library/Application Support/YouTube Downloader/errors.log), чтобы потом разобраться."""
+    try:
+        os.makedirs(SUPPORT_DIR, exist_ok=True)
+        if os.path.exists(ERROR_LOG) and os.path.getsize(ERROR_LOG) > 512 * 1024:
+            os.replace(ERROR_LOG, ERROR_LOG + ".old")
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            when = time.strftime("%Y-%m-%d %H:%M:%S")
+            f.write(f"{when}  v{APP_VERSION}  {getattr(job, 'url', '') or '-'}\n    {raw}\n")
+    except OSError:
+        pass
+
 
 class Controller:
     """Вся логика программы. Окно (ui/index.html) зовёт методы Api, а сюда приходят события движка."""
@@ -355,7 +371,8 @@ class Controller:
             try:
                 code, saved, existing, rescued = self.engine.run(job)
             except Exception as e:  # noqa: BLE001
-                job.last_error = engine.explain_error(str(e))
+                job.last_error, job.last_error_raw = engine.explain_error(str(e)), str(e)
+                write_error_log(job, str(e))
                 code, saved, existing, rescued = 1, [], [], []
             if gen != self.queue_gen:
                 return                  # отменили, пока скачивалось: результат не нужен
@@ -403,7 +420,7 @@ class Controller:
             b["failed"] += 1
             note = getattr(job, "last_error", "") or "Не получилось скачать. Попробуйте ещё раз."
             b["last_error"] = note
-            self.item(job.id, status="error", note=note)
+            self.item(job.id, status="error", note=note, detail=getattr(job, "last_error_raw", "") or "")
 
     def finish(self):
         b = self.batch or {"saved": [], "existing": 0, "failed": 0}
@@ -502,11 +519,18 @@ class Controller:
             self.stop_ticker()
         elif kind == "log":
             self.log(data)
+        elif kind == "retry":
+            n, total = data
+            self.set_current(self.current.get("pct") or 0, f"Сервер YouTube не отвечает — пробую ещё раз ({n} из {total})",
+                             busy=True, indeterminate=not self.current.get("pct"), stage="dl",
+                             action="Жду ответа от YouTube")
         elif kind == "error":
+            text, raw = data if isinstance(data, tuple) else (data, data)
             job = getattr(self, "cur_job", None)
             if job:
-                job.last_error = data
-            self.push("log", "✗ " + data)
+                job.last_error, job.last_error_raw = text, raw
+            write_error_log(job, raw)
+            self.push("log", "✗ " + text)
 
     def log(self, text):
         job = getattr(self, "cur_job", None)

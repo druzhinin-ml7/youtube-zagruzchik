@@ -767,7 +767,8 @@ function renderQueue(items) {
   box.innerHTML = list.map((it) => {
     const st = { done: ['done', ICON.check, 'Готово'], exists: ['done', ICON.same, 'Уже есть'], error: ['error', ICON.x, 'Ошибка'],
                  cancelled: ['wait', ICON.x, 'Отменено'], paused: ['error', ICON.clock, 'Ждёт решения'], active: ['active', ICON.down, 'Скачивается'], waiting: ['wait', ICON.clock, 'Ждёт'] }[it.status] || ['wait', ICON.clock, ''];
-    const right = it.path && (it.status === 'done' || it.status === 'exists') ? `<button data-reveal="${esc(it.path)}">Показать</button>` : st[2];
+    const right = it.path && (it.status === 'done' || it.status === 'exists') ? `<button data-reveal="${esc(it.path)}">Показать</button>`
+      : it.status === 'error' && it.detail ? `<button data-detail="${it.id}">Подробнее</button>` : st[2];
     return `<div class="q-row"><div class="ic ${st[0]}">${st[1]}</div>
       <div class="t"><b>${esc(it.label)}</b><small>${esc(it.note || (it.mode === 'mp4' ? 'видео' : 'музыка'))}</small></div>
       <div class="r">${right}</div></div>`;
@@ -993,7 +994,14 @@ function bind() {
   $('#volumes').onclick = (e) => { const b = e.target.closest('[data-vol]'); if (b) api.use_volume(b.dataset.vol); };
   $('#theme').onclick = (e) => { const b = e.target.closest('button'); if (b) api.set_opt('theme', b.dataset.t); };
   $('#upd-ytdlp').onclick = async () => { if (await ask('Проверить модуль YouTube?', 'Это не обновление программы, а только её части, которая скачивает с YouTube. Помогает, если YouTube что-то поменял и скачивание перестало работать.', 'Проверить')) api.update_ytdlp(); };
-  $('#queue').onclick = (e) => { const b = e.target.closest('[data-reveal]'); if (b) api.reveal_path(b.dataset.reveal); };
+  $('#queue').onclick = (e) => {
+    const b = e.target.closest('[data-reveal]'); if (b) { api.reveal_path(b.dataset.reveal); return; }
+    const d = e.target.closest('[data-detail]');
+    if (d) {
+      const it = (S.items || []).find((x) => String(x.id) === d.dataset.detail);
+      if (it) ask('Что пошло не так', `${it.note}\n\nТехнические подробности (пригодятся, если будете спрашивать помощи):\n${it.detail}\n\nВсе ошибки записываются в файл: ~/Library/Application Support/YouTube Downloader/errors.log`, 'Понятно', false);
+    }
+  };
   $('#need').onclick = async (e) => {
     const b = e.target.closest('[data-act]'); if (!b) return;
     const a = b.dataset.act;
