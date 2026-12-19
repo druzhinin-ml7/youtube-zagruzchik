@@ -21,8 +21,10 @@ import urllib.request
 GITHUB_REPO = "druzhinin-ml7/youtube-zagruzchik"
 LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases/latest"
-ASSET_PREFIX = "YouTube-Zagruzchik"
-UA = {"User-Agent": "youtube-zagruzchik-updater"}
+ASSET_PREFIX = "YouSave"
+OLD_ASSET_PREFIX = "YouTube-Zagruzchik"   # так файл назывался до 1.3.4 — старые версии ищут его по этому имени
+APP_FILE = "YouSave.app"
+UA = {"User-Agent": "yousave-updater"}
 
 
 class UpdateError(Exception):
@@ -46,7 +48,7 @@ def current_app_path():
 
 def _translocated_source(app_path):
     """Если macOS запустила программу из временной папки (AppTranslocation) — откуда на самом деле
-    (например, «/Volumes/YouTube Загрузчик/YouTube Загрузчик.app» с установочного диска)."""
+    (например, «/Volumes/YouSave/YouSave.app» с установочного диска)."""
     if not app_path or "/AppTranslocation/" not in app_path:
         return None
     root = app_path.split("/AppTranslocation/", 1)[0] + "/AppTranslocation/" + \
@@ -80,6 +82,37 @@ def install_target(app_path):
     return cand if _writable(cand) else None
 
 
+def rename_target(app_path):
+    """Программа называлась «YouTube Загрузчик.app». Если она лежит под старым именем в обычной папке,
+    куда можно писать, — вернёт новый путь «…/YouSave.app». Иначе None."""
+    if not app_path or os.path.basename(app_path) == APP_FILE:
+        return None
+    if "/AppTranslocation/" in app_path or app_path.startswith("/Volumes/"):
+        return None
+    new = os.path.join(os.path.dirname(app_path), APP_FILE)
+    if os.path.exists(new) or not _writable(app_path):
+        return None
+    return new
+
+
+def migrate_name(app_path, pid, log_path=None):
+    """Один раз после обновления: переименовать себя в YouSave.app и открыться заново уже под новым именем.
+    True — переименовали, текущей программе надо сразу выйти."""
+    new = rename_target(app_path)
+    if not new:
+        return False
+    try:
+        os.rename(app_path, new)
+    except OSError:
+        return False
+    q = shlex.quote
+    script = f"while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; open {q(new)}"
+    out = open(log_path, "a") if log_path else subprocess.DEVNULL
+    subprocess.Popen(["/bin/bash", "-c", script], stdout=out, stderr=out, stdin=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
+    return True
+
+
 def _get(url, ctx, timeout=30):
     req = urllib.request.Request(url, headers={**UA, "Accept": "application/vnd.github+json"})
     return urllib.request.urlopen(req, context=ctx, timeout=timeout)
@@ -93,7 +126,8 @@ def check(current_version, ctx):
     if parse_version(tag) <= parse_version(current_version):
         return None
     assets = data.get("assets") or []
-    dmg = next((a for a in assets if a["name"].startswith(ASSET_PREFIX) and a["name"].endswith(".dmg")), None)
+    dmg = next((a for p in (ASSET_PREFIX, OLD_ASSET_PREFIX) for a in assets
+                if a["name"].startswith(p) and a["name"].endswith(".dmg")), None)
     if not dmg:
         return None
     sums = next((a for a in assets if a["name"] == "SHA256SUMS"), None)
@@ -164,7 +198,7 @@ def install(dmg_path, running_app, pid, log_path):
     old_volume = "/".join(src.split("/")[:3]) if src.startswith("/Volumes/") else ""
 
     mount = tempfile.mkdtemp(prefix="ytz-mount-")
-    staged = os.path.join(parent, ".youtube-zagruzchik-update.app")
+    staged = os.path.join(parent, ".yousave-update.app")
     try:
         _run("/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen",
              "-mountpoint", mount, dmg_path)

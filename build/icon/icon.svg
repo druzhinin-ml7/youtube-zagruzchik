@@ -11,8 +11,8 @@
       <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="lo" cx="1" cy="1" r="0.75">
-      <stop offset="0" stop-color="#ff6440" stop-opacity="0.32"/>
-      <stop offset="1" stop-color="#ff6440" stop-opacity="0"/>
+      <stop offset="0" stop-color="#ff0033" stop-opacity="0.32"/>
+      <stop offset="1" stop-color="#ff0033" stop-opacity="0"/>
     </radialGradient>
     <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
       <circle cx="11" cy="11" r="2.6" fill="#ffffff" fill-opacity="0.13"/>
@@ -31,7 +31,7 @@
     <rect x="100" y="100" width="824" height="824" fill="url(#hi)"/>
     <rect x="100" y="100" width="824" height="824" fill="url(#dots)" mask="url(#m)"/>
   </g>
-  <path d="M512 250 v330" stroke="#ff6a47" stroke-width="88" stroke-linecap="round"/>
-  <path d="M352 440 L512 600 L672 440" fill="none" stroke="#ff6a47" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M512 250 v330" stroke="#ff2448" stroke-width="88" stroke-linecap="round"/>
+  <path d="M352 440 L512 600 L672 440" fill="none" stroke="#ff2448" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
   <rect x="300" y="700" width="424" height="76" rx="38" fill="#fff"/>
 </svg>

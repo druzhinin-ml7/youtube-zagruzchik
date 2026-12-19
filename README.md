@@ -1,4 +1,6 @@
-# YouTube Загрузчик
+# YouSave
+
+_Раньше называлась «YouTube Загрузчик»._
 
 Простая программа для macOS: вставляешь ссылку с YouTube — получаешь **MP3** (музыка) или **MP4** (видео).
 
@@ -13,17 +15,17 @@
 - можно вырезать только отрезок (с 1:30 до 4:05)
 - уведомление со звуком, когда всё скачалось; история загрузок
 - всё нужное уже внутри: ничего доустанавливать не надо
-- обновляется сама: кнопка «Обновить программу» появляется, когда выходит новая версия
+- обновляется сама: карточка «Обновить» появляется, когда выходит новая версия; модуль YouTube проверяется сам раз в 3 дня
 
 ## Скачать
 
-**[Последняя версия →](https://github.com/druzhinin-ml7/youtube-zagruzchik/releases/latest)** — файл `YouTube-Zagruzchik-….dmg`.
+**[Последняя версия →](https://github.com/druzhinin-ml7/youtube-zagruzchik/releases/latest)** — файл `YouSave-….dmg`.
 
 Требования: Mac на Apple Silicon (M1 и новее), macOS 12+.
 
 ## Установка
 
-1. Открой DMG и перетащи «YouTube Загрузчик» в «Программы».
+1. Открой DMG и перетащи «YouSave» в «Программы».
 2. Первый запуск: программа не подписана платным сертификатом Apple, поэтому macOS спросит разрешение.
    Открой **Системные настройки → Конфиденциальность и безопасность** и нажми **«Всё равно открыть»**. Один раз.
 
@@ -34,7 +36,7 @@
 | [yt-dlp](https://github.com/yt-dlp/yt-dlp) | Unlicense |
 | [FFmpeg](https://ffmpeg.org) 9.1 + [LAME](https://lame.sourceforge.io) — минимальная сборка, см. `build/build_ffmpeg.sh` | LGPL 2.1 |
 | [Deno](https://deno.com) — для обработки защиты YouTube | MIT |
-| Python 3.13 + Tk ([python-build-standalone](https://github.com/astral-sh/python-build-standalone)) | PSF |
+| Python 3.13 + [pywebview](https://pywebview.flowrl.com) | PSF / BSD |
 
 Сборка: `build/build_ffmpeg.sh` (ffmpeg из официальных исходников), затем `build/build_app.sh`.
 

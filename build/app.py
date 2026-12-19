@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""YouTube Загрузчик — музыка в MP3 и видео в MP4.
+"""YouSave (раньше «YouTube Загрузчик») — музыка в MP3 и видео в MP4 с YouTube.
 
 Самодостаточная версия: Python, yt-dlp, ffmpeg и Deno лежат внутри приложения.
 """
@@ -17,8 +17,8 @@ import time
 from datetime import datetime
 import urllib.request
 
-APP_NAME = "YouTube Загрузчик"
-APP_VERSION = "1.3.3"
+APP_NAME = "YouSave"
+APP_VERSION = "1.3.4"
 SUPPORT_DIR = os.path.expanduser("~/Library/Application Support/YouTube Downloader")
 SETTINGS_PATH = os.path.join(SUPPORT_DIR, "settings.json")
 WORK_DIR = os.path.expanduser("~/Library/Caches/YouTube Downloader/work")
@@ -27,7 +27,17 @@ YTDLP_RELEASE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
 
 
 # --- если пользователь обновил yt-dlp из программы, берём свежую версию ---
+STAGED_YTDLP = UPDATED_YTDLP + ".new"   # скачан, но включится только при следующем запуске
+YTDLP_CHECK_EVERY = 3 * 24 * 3600          # сама проверяет модуль YouTube раз в 3 дня
+
+
 def _load_yt_dlp():
+    # новый модуль подменяем только до его загрузки: менять файл, из которого уже идёт работа, нельзя
+    if os.path.isfile(STAGED_YTDLP):
+        try:
+            os.replace(STAGED_YTDLP, UPDATED_YTDLP)
+        except OSError:
+            pass
     if os.path.isfile(UPDATED_YTDLP):
         sys.path.insert(0, UPDATED_YTDLP)
         try:
@@ -100,8 +110,31 @@ def ssl_context():
         return ssl.create_default_context()
 
 
+def latest_ytdlp_version():
+    """Номер последней версии yt-dlp на GitHub (без скачивания самого модуля)."""
+    req = urllib.request.Request("https://github.com/yt-dlp/yt-dlp/releases/latest",
+                                 headers={"User-Agent": "yt-downloader-app"}, method="HEAD")
+    with urllib.request.urlopen(req, context=ssl_context(), timeout=30) as r:
+        url = r.geturl()
+    return url.rstrip("/").rsplit("/tag/", 1)[1] if "/tag/" in url else None
+
+
+def zip_version(path):
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            src = z.read("yt_dlp/version.py").decode()
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
+    for line in src.splitlines():
+        if line.startswith("__version__"):
+            return line.split("=", 1)[1].strip().strip("'\"")
+    return None
+
+
 def update_yt_dlp():
-    """Скачивает официальную свежую сборку yt-dlp и проверяет её контрольную сумму."""
+    """Скачивает официальную свежую сборку yt-dlp и проверяет её контрольную сумму.
+    Файл кладётся рядом и включается при следующем запуске программы."""
     ctx = ssl_context()
 
     def fetch(name):
@@ -118,15 +151,15 @@ def update_yt_dlp():
     tmp = UPDATED_YTDLP + ".tmp"
     with open(tmp, "wb") as f:
         f.write(data)
-    os.replace(tmp, UPDATED_YTDLP)
-    # версию вытаскиваем из самого архива
-    import zipfile
-    with zipfile.ZipFile(UPDATED_YTDLP) as z:
-        src = z.read("yt_dlp/version.py").decode()
-    for line in src.splitlines():
-        if line.startswith("__version__"):
-            return line.split("=", 1)[1].strip().strip("'\"")
-    return "?"
+    v = zip_version(tmp)
+    if not v:
+        os.remove(tmp)
+        raise RuntimeError("скачанный модуль повреждён")
+    if v == yt_dlp.version.__version__:
+        os.remove(tmp)          # такой уже работает — ничего не меняем
+    else:
+        os.replace(tmp, STAGED_YTDLP)
+    return v
 
 
 
@@ -193,6 +226,7 @@ class Controller:
         self.rescued = []               # готовые файлы, которые не записались на отключённые наушники
         self.rescue_wait = False        # ждём, пока наушники подключат обратно
         self.settings = self._migrate(load_settings())
+        self.ytdlp_staged = zip_version(STAGED_YTDLP)
         self.history = load_history()
         self.engine = engine.Engine(FFMPEG_DIR, DENO, WORK_DIR, self.on_engine, self.cancel)
 
@@ -252,7 +286,7 @@ class Controller:
         with self.lock:
             waiting = len(self.pending)
         return {
-            "version": APP_VERSION, "ytdlp": yt_dlp.version.__version__,
+            "version": APP_VERSION, "ytdlp": yt_dlp.version.__version__, "ytdlpStaged": self.ytdlp_staged,
             "mode": mode, "qualities": MODES[mode]["qualities"], "quality": self.opt("quality"),
             "folder": folder, "folderShort": self.short_path(folder),
             "folderProblem": self.folder_problem(folder),
@@ -687,6 +721,27 @@ class Controller:
                                "size": f"{info['size'] // 1_000_000} МБ", "_info": info}
             self.push("state", self.state())
 
+    def auto_check_ytdlp(self):
+        """Тихо, раз в 3 дня: если вышел новый модуль YouTube — скачать его заранее.
+        Он включится при следующем запуске, папе ничего нажимать не нужно."""
+        time.sleep(40)
+        while True:
+            last = self.settings.get("ytdlp_checked", 0)
+            if time.time() - last >= YTDLP_CHECK_EVERY and not self.task:
+                try:
+                    latest = latest_ytdlp_version()
+                    have = zip_version(STAGED_YTDLP) or yt_dlp.version.__version__
+                    if latest and latest != have:
+                        v = update_yt_dlp()
+                        if v != yt_dlp.version.__version__:
+                            self.ytdlp_staged = v
+                            self.push("state", self.state())
+                    self.settings["ytdlp_checked"] = time.time()
+                    save_settings(self.settings)
+                except Exception:  # noqa: BLE001 — нет сети и т.п.: попробуем позже
+                    pass
+            time.sleep(6 * 3600)
+
     def update_ytdlp(self):
         if self.task or self.queue_running:
             return
@@ -701,8 +756,11 @@ class Controller:
                     self.toast(f"Модуль YouTube уже свежий ({v}) — ничего делать не нужно", "ok")
                     text = f"Модуль YouTube уже свежий ({v})"
                 else:
+                    self.ytdlp_staged = v
                     self.toast(f"Модуль YouTube обновлён до {v}. Закрой и снова открой программу", "ok")
                     text = f"Модуль YouTube обновлён до {v} — закрой и снова открой программу"
+                self.settings["ytdlp_checked"] = time.time()
+                save_settings(self.settings)
             except Exception as e:  # noqa: BLE001
                 self.toast(f"Не удалось проверить модуль YouTube: {e}", "error")
                 text = "Не удалось проверить модуль YouTube"
@@ -885,7 +943,7 @@ def install_cmd_keys(c):
     AppHelper.callAfter(install)
 
 
-DRAG_STRIP = 30   # верхняя полоса окна (в точках), за которую окно можно таскать
+DRAG_STRIP = 52   # верхняя строка окна (там нет кнопок — только заголовок)   # верхняя полоса окна (в точках), за которую окно можно таскать
 
 
 def style_window(c):
@@ -895,6 +953,7 @@ def style_window(c):
     from PyObjCTools import AppHelper
     if not c.window.events.shown.wait(15):
         return
+    c.window.events.loaded.wait(15)   # веб-страница становится содержимым окна только после загрузки
 
     def apply():
         w = c.window.native
@@ -903,6 +962,44 @@ def style_window(c):
         w.setStyleMask_(w.styleMask() | AppKit.NSWindowStyleMaskFullSizeContentView)
         w.setTitlebarAppearsTransparent_(True)
         w.setTitleVisibility_(AppKit.NSWindowTitleHidden)
+        if hasattr(w, "setTitlebarSeparatorStyle_"):
+            w.setTitlebarSeparatorStyle_(0)   # NSTitlebarSeparatorStyleNone
+        # pywebview красит полосу заголовка в серый цвет окна — из-за этого кнопки окна
+        # висели над приложением на отдельной серой полосе. Делаем её прозрачной.
+        try:
+            frame_view = w.contentView().superview()
+            for v in frame_view.subviews():
+                if "Titlebar" in v.className() and v.respondsToSelector_("setBackgroundColor:"):
+                    v.setBackgroundColor_(AppKit.NSColor.clearColor())
+        except Exception:
+            pass
+        # Новые macOS рисуют над веб-страницей под заголовком матовую «полосу прокрутки» — убираем.
+        web = w.contentView()
+        try:
+            if web.respondsToSelector_("_setAutomaticallyAdjustsContentInsets:"):
+                web._setAutomaticallyAdjustsContentInsets_(False)
+            if web.respondsToSelector_("setObscuredContentInsets:"):
+                web.setObscuredContentInsets_(AppKit.NSEdgeInsetsMake(0, 0, 0, 0))
+        except Exception:
+            pass
+        if os.environ.get("YTZ_DEBUG_WIN"):
+            with open(os.path.join(SUPPORT_DIR, "win.log"), "w") as f:
+                f.write(f"mask={w.styleMask():#x} transparent={w.titlebarAppearsTransparent()}\n")
+                f.write(f"content={web.className()} frame={web.frame()}\n")
+                def dump(v, d=0):
+                    extra = ""
+                    for sel in ("backgroundColor", "isOpaque", "material", "isHidden", "alphaValue"):
+                        if v.respondsToSelector_(sel):
+                            extra += f" {sel}={getattr(v, sel)()}"
+                    f.write("  " * d + f"{v.className()} h={v.frame().size.height:.0f}{extra}\n")
+                    if d < 5 and v is not web:
+                        for ch in v.subviews():
+                            dump(ch, d + 1)
+                dump(w.contentView().superview())
+                for sel in ("obscuredContentInsets", "_automaticallyAdjustsContentInsets",
+                            "_topContentInset", "_obscuredInsets"):
+                    if web.respondsToSelector_(sel):
+                        f.write(f"{sel} = {getattr(web, sel)()}\n")
         buttons = [w.standardWindowButton_(b) for b in (AppKit.NSWindowCloseButton,
                    AppKit.NSWindowMiniaturizeButton, AppKit.NSWindowZoomButton)]
 
@@ -930,11 +1027,28 @@ def style_window(c):
 
 
 def run_window():
+    # раньше программа называлась «YouTube Загрузчик.app» — переименовываемся и открываемся заново
+    try:
+        os.makedirs(SUPPORT_DIR, exist_ok=True)
+        if selfupdate.migrate_name(selfupdate.current_app_path(), os.getpid(),
+                                   os.path.join(SUPPORT_DIR, "rename.log")):
+            sys.exit(0)
+    except SystemExit:
+        raise
+    except Exception:  # noqa: BLE001 — не получилось: просто работаем под старым именем
+        pass
     c = Controller()
     with open(os.path.join(ui_dir(), "index.html"), encoding="utf-8") as f:
         html = f.read()
-    c.window = webview.create_window(APP_NAME, html=html, js_api=Api(c), width=1240, height=860,
-                                     min_size=(1080, 720), background_color="#EEF0F4")
+    width, height = 1240, 920   # столько нужно, чтобы во время загрузок всё помещалось без прокрутки
+    try:
+        import AppKit
+        vis = AppKit.NSScreen.mainScreen().visibleFrame().size
+        width, height = min(width, int(vis.width) - 40), min(height, int(vis.height) - 20)
+    except Exception:  # noqa: BLE001
+        pass
+    c.window = webview.create_window(APP_NAME, html=html, js_api=Api(c), width=width, height=height,
+                                     min_size=(1080, 720), background_color="#F7F7F9")
 
     def on_start():
         install_cmd_keys(c)
@@ -943,6 +1057,7 @@ def run_window():
         threading.Thread(target=c.watch_volumes, daemon=True).start()
         if selfupdate.current_app_path():
             threading.Thread(target=c.check_app_update, daemon=True).start()
+        threading.Thread(target=c.auto_check_ytdlp, daemon=True).start()
 
     webview.start(on_start, localization=RU_MENU, debug=os.environ.get("YTZ_DEBUG") == "1")
 
